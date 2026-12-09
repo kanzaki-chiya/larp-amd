@@ -2020,6 +2020,7 @@ fn create() -> windows::core::Result<Host> {
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_nvidia(ids.is_some_and(|(vendor, _)| vendor == 0x10de));
         // Under Wine (Proton, vkd3d-proton on RADV) an AMD card's lists of `LARP_NO_LIVE_QUADS`
         // (the default one and the learned one) work around Windows' driver compiler, which is
         // not there; their form shows coloured spots on lights and glass (issue 632; upstream

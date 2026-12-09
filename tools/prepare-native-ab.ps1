@@ -25,9 +25,8 @@ param([switch]$Intro, [switch]$SeriesS, [switch]$Stock, [ValidateRange(5,8)][int
 Replace-Line "-notin 'fast', 'free', 'title'" "-notin 'hybrid', 'fast', 'free', 'title'"
 Replace-Line 'cpu_cores is fast, free or title' 'cpu_cores is hybrid, fast, free or title'
 Replace-Line 'Get-ChildItem env:LARP_* | ForEach-Object' @'
-Get-ChildItem env:LARP_* | Where-Object { $_.Name -notin 'LARP_OPT_BARRIER_MERGE','LARP_OPT_SUBRENDER_SHARDS','LARP_OPT_SUBMIT_TABLES','LARP_MIMALLOC','LARP_KEPT_MIPS_MB','LARP_HYBRID_RECORDING_MASK' } | ForEach-Object
+Get-ChildItem env:LARP_* | Where-Object { $_.Name -notin 'LARP_OPT_BARRIER_MERGE','LARP_OPT_SUBRENDER_SHARDS','LARP_OPT_SUBMIT_TABLES','LARP_MIMALLOC','LARP_KEPT_MIPS_MB','LARP_HYBRID_RECORDING_MASK','LARP_HOST_FLOAT','LARP_HOST_NVIDIA' } | ForEach-Object
 '@
-Replace-Line "`$env:LARP_CACHE_DIR = Join-Path `$here 'cache'" ("`$env:LARP_CACHE_DIR = '" + (Join-Path $Package 'cache').Replace("'", "''") + "'")
 Replace-Line 'if ($opt[''cpu_cores''] -ne ''fast'') { $env:LARP_CORES = $opt[''cpu_cores''] }' @'
 $env:LARP_CORES = if ($Cores) { $Cores } elseif ($Stock) { 'free' } else { $opt['cpu_cores'] }
 $env:LARP_EVEN_PACING = '1'

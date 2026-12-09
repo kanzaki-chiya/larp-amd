@@ -40,6 +40,26 @@ fn main() {
     let digest = src_hash::digest(&root, &files).expect("larp-shader sources read");
     println!("cargo:rustc-env=LARP_SHADER_SOURCES={digest}");
     println!("cargo:rustc-env=LARP_SHADER_SOURCE_FILES={}", files.len());
+    let scoped = [
+        ("ALIKE", "src/emit/alike.rs"),
+        ("OWN_BITS", "src/emit/own_bits.rs"),
+        ("RAYQUERY", "src/emit/rayquery.rs"),
+        ("SITES_PLAN", "src/emit/sites/plan.rs"),
+        ("PAIRS", "src/emit/bitcode/pairs.rs"),
+        ("INTERSECT", "src/emit/intersect.rs"),
+        ("PERM", "src/emit/lower/perm.rs"),
+        ("COUNTED", "src/emit/counted.rs"),
+    ];
+    for (key, path) in scoped {
+        let digest = src_hash::digest(&root, &[PathBuf::from(path)]).expect("scoped shader source");
+        println!("cargo:rustc-env=LARP_SCOPED_{key}={digest}");
+    }
+    let core: Vec<_> = files.into_iter().filter(|path| {
+        let name = path.to_string_lossy().replace('\\', "/");
+        !scoped.iter().any(|(_, scoped)| *scoped == name)
+            && !matches!(name.as_str(), "src/emit/buffer_tests.rs" | "src/emit/host.rs" | "src/emit/validator.rs" | "src/emit/rect.rs")
+    }).collect();
+    println!("cargo:rustc-env=LARP_SHADER_CORE={}", src_hash::digest(&root, &core).expect("core sources"));
     // The manifest verifies other sources (or none): the shader cache keys
     // on the sources then (`emit::key`), and every change to the code
     // translates every shader again until the check tool is run.
