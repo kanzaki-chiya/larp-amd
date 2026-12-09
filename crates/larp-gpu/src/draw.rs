@@ -344,7 +344,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
         .collect();
     {
         let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-        let picks = guard.get_or_insert_with(Default::default);
+        let picks = guard.get_or_insert_with(heap_picks);
         for &at in &host_pointers {
             picks.entry(at).or_insert_with(Picks::default);
         }
@@ -1725,7 +1725,10 @@ struct Span {
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies — the stale state is the worse half of the bug.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+type HeapPicks = crate::host::FastMap<usize, Picks, larp_core::key_hash::KeyBuild>;
+fn heap_picks() -> HeapPicks { HeapPicks::with_hasher(crate::host::submit_hash()) }
+
+static HEAP_PICKS: std::sync::Mutex<Option<HeapPicks>> =
     std::sync::Mutex::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
@@ -3594,7 +3597,7 @@ impl State {
         // their logs keep, it looks at all of them.
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
-            .get_or_insert_with(Default::default)
+            .get_or_insert_with(heap_picks)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
         // The counts before anything is resolved: what this pass finds
@@ -6078,7 +6081,8 @@ impl State {
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
         if self.singles.0 != heap_key {
-            self.singles = (heap_key, Vec::new());
+            self.singles.0 = heap_key;
+            if crate::perf_flags::submit_tables() { self.singles.1.clear(); } else { self.singles.1 = Vec::new(); }
         }
         if let Some(index) = self.singles.1.pop() {
             return Some(index);
@@ -7323,7 +7327,7 @@ mod tests {
         let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
         {
             let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-            let picks = guard.get_or_insert_with(Default::default);
+            let picks = guard.get_or_insert_with(heap_picks);
             picks.insert(gone, Picks::default());
             picks.insert(kept, Picks::default());
         }

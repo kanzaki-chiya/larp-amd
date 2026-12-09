@@ -4,6 +4,27 @@
 
 use std::sync::OnceLock;
 
+pub(crate) fn barrier_merge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(&ON, "LARP_OPT_BARRIER_MERGE", "merge compatible global barriers")
+}
+
+pub(crate) fn submit_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_SUBMIT_TABLES", "fast submission and draw tables")
+}
+
+#[inline]
+pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = std::env::var_os(var).is_some_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        });
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {

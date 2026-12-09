@@ -10,6 +10,9 @@
 //! cores of a faster class.
 //!
 //! `LARP_CORES` says what is done:
+//! - `hybrid`: on mixed efficiency classes, main, frame, submit, present and
+//!   draw/dispatch recording threads use the fastest class. A request limited
+//!   to console processors 8–12 also identifies a recording thread.
 //! - `fast`, the default: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
@@ -56,6 +59,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
@@ -200,24 +204,30 @@ fn better() -> Option<u64> {
 /// What `LARP_CORES` asks for (the module's text).
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
+    Hybrid,
     Fast,
     Title,
     Free,
+}
+
+fn configured(value: Option<&str>) -> Mode {
+    match value.map(str::trim) {
+        Some("title") => Mode::Title,
+        Some("free" | "0" | "off") => Mode::Free,
+        Some("fast") | None => Mode::Fast,
+        Some("hybrid") => Mode::Hybrid,
+        Some(other) => {
+            tracing::warn!("thread placement: unknown LARP_CORES={other}; fast is used");
+            Mode::Fast
+        }
+    }
 }
 
 /// The mode, read when first asked ([`start`]).
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
-                Mode::Fast
-            }
-        };
+        let mode = configured(std::env::var("LARP_CORES").ok().as_deref());
         if mode == Mode::Free {
             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
         }
@@ -225,27 +235,30 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Installs the frame-thread callback before any title code runs.
 pub fn start() {
     if bound_to().is_some() {
-        larp_gpu::on_frame_thread(frame_thread);
+        if mode() == Mode::Hybrid {
+            larp_gpu::on_gpu_work_thread(pin_current);
+        } else {
+            larp_gpu::on_frame_thread(frame_thread);
+        }
         #[cfg(feature = "diagnostics")]
-        larp_gpu::on_report(report);
+        if mode() == Mode::Fast { larp_gpu::on_report(report); }
     }
 }
 
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
-/// within the process's processors, where they are fewer than those;
-/// otherwise none, and nothing is bound.
+/// The process-allowed processors for a role that requires binding.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| match mode() {
+        Mode::Fast => chosen(),
+        Mode::Hybrid => hybrid().map(|(p, _)| p),
+        _ => None,
+    })
 }
 
-fn chosen() -> Option<usize> {
+fn process_mask() -> Option<usize> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -253,6 +266,34 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
+    Some(allowed)
+}
+
+fn tiers(cores: &[(u8, u64)], allowed: usize) -> Option<(usize, usize)> {
+    let fastest = cores.iter().map(|c| c.0).max()?;
+    let (mut p, mut e) = (0, 0);
+    for &(class, mask) in cores {
+        let tier = if class == fastest { &mut p } else { &mut e };
+        *tier |= mask as usize & allowed;
+    }
+    (p != 0 && e != 0 && p & e == 0 && p | e == allowed).then_some((p, e))
+}
+
+fn hybrid() -> Option<(usize, usize)> {
+    static MASKS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *MASKS.get_or_init(|| {
+        let masks = classed_cores().ok().and_then(|cores| tiers(&cores, process_mask()?));
+        if let Some((p, e)) = masks {
+            tracing::info!("thread placement: hybrid P={p:#x} E={e:#x}; main/frame/submit/present/recording use P, other title threads use {:#x}", p | e);
+        } else {
+            tracing::info!("thread placement: hybrid needs two available efficiency classes in group 0; nothing is bound");
+        }
+        masks
+    })
+}
+
+fn chosen() -> Option<usize> {
+    let allowed = process_mask()?;
     let Some(better) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
@@ -310,7 +351,70 @@ fn current_thread() -> *mut c_void {
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
-    bind(current_thread(), Side::Title);
+    if mode() == Mode::Fast {
+        bind(current_thread(), Side::Title);
+    }
+}
+
+pub fn main_thread() {
+    if mode() == Mode::Hybrid {
+        pin_current("title main");
+    } else {
+        bind(current_thread(), Side::Title);
+    }
+}
+
+fn pin_current(role: &'static str) {
+    if let Some((p, _)) = hybrid() {
+        let asked = GroupAffinity { mask: p, group: 0, reserved: [0; 3] };
+        hybrid_affinity(current_thread(), asked, std::ptr::null_mut(), Some(role), p);
+    }
+}
+
+// Keep a waitable reference to the actual thread. A numeric ID alone can be
+// recycled after exit. Only affinity requests and first GPU use touch this lock.
+static PINNED_IDS: Mutex<Vec<(u32, OwnedHandle)>> = Mutex::new(Vec::new());
+
+fn hybrid_affinity(
+    thread: *mut c_void, asked: GroupAffinity, previous: *mut GroupAffinity,
+    role: Option<&'static str>, p: usize,
+) -> i32 {
+    use windows_sys::Win32::Foundation::{DuplicateHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetThreadId,
+        THREAD_SYNCHRONIZE, WaitForSingleObject};
+
+    let mut live = PINNED_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    live.retain(|(_, handle)| unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_TIMEOUT });
+    let id = unsafe { GetThreadId(thread) };
+    let known = id != 0 && live.iter().any(|(tid, _)| *tid == id);
+    if !known && role.is_none() {
+        // An ordinary thread already has the process mask. Leaving it alone
+        // also protects an already pinned thread passed via a restricted handle.
+        return previous_affinity(thread, previous);
+    }
+    let target = GroupAffinity { mask: p, ..asked };
+    let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
+    let done = set(thread, &target, previous);
+    if done == 0 {
+        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(id, error = %std::io::Error::last_os_error(), "thread placement: hybrid bind refused");
+        }
+    } else if !known {
+        let process = unsafe { GetCurrentProcess() };
+        let mut handle = std::ptr::null_mut();
+        if id != 0 && unsafe { DuplicateHandle(process, thread, process, &mut handle, THREAD_SYNCHRONIZE, 0, 0) } != 0 {
+            // SAFETY: DuplicateHandle returned a new handle owned by this process.
+            live.push((id, unsafe { OwnedHandle::from_raw_handle(handle) }));
+            tracing::info!(id, role, live = live.len(), "thread placement: critical thread bound to P={p:#x}");
+        }
+    }
+    done
+}
+
+fn previous_affinity(thread: *mut c_void, previous: *mut GroupAffinity) -> i32 {
+    if previous.is_null() { return 1; }
+    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+    get(thread, previous)
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
@@ -353,7 +457,7 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
+    if mode() != Mode::Fast || bound_to().is_none() {
         return create(attributes, stack, start, parameter, flags, id);
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
@@ -372,6 +476,11 @@ pub extern "system" fn CreateThread(
 /// better cores); in the other modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
+    if mode() == Mode::Hybrid {
+        let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+        let mut current = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+        return if get(thread, &mut current) != 0 { current.mask } else { 0 };
+    }
     match bound_to() {
         Some(bound) => {
             SAID.call_once(|| {
@@ -431,6 +540,20 @@ enum Placed {
     AsItIs,
 }
 
+fn recording_mask(mask: usize) -> bool {
+    const RECORDING: usize = 0b1_1111 << 8;
+    mask != 0 && mask & !RECORDING == 0
+}
+
+fn hybrid_recording_mask() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_HYBRID_RECORDING_MASK").is_some_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
 fn placed(mask: u64) -> Placed {
     if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
         return Placed::AsItIs;
@@ -476,7 +599,17 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    let placed = match mode() {
+        Mode::Title => placed(asked.mask as u64),
+        Mode::Hybrid if asked.group == 0 && asked.mask != 0 => match hybrid() {
+            Some((p, _)) => {
+                let role = (hybrid_recording_mask() && recording_mask(asked.mask)).then_some("recording mask");
+                return hybrid_affinity(thread, asked, previous, role, p);
+            }
+            None => Placed::Dropped,
+        },
+        _ => Placed::Dropped,
+    };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {
@@ -489,12 +622,7 @@ pub extern "system" fn SetThreadGroupAffinity(
         }
         Placed::Dropped => {
             said(asked.mask as u64, None, true);
-            if previous.is_null() {
-                return 1;
-            }
-            // What the thread has, as the call would have told it.
-            let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
-            get(thread, previous)
+            previous_affinity(thread, previous)
         }
     }
 }
@@ -509,5 +637,82 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
         ],
         exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_is_the_default_and_hybrid_requires_an_explicit_request() {
+        for value in [None, Some("unknown"), Some("fast")] {
+            assert!(configured(value) == Mode::Fast);
+        }
+        assert!(configured(Some("hybrid")) == Mode::Hybrid);
+    }
+
+    #[test]
+    fn hybrid_uses_both_available_classes() {
+        let mut cores = Vec::new();
+        cores.extend((0..6).map(|i| (2, 3 << (2 * i))));
+        cores.extend((12..20).map(|i| (0, 1 << i)));
+        assert_eq!(tiers(&cores, 0xfffff), Some((0xfff, 0xff000)));
+        assert_eq!(tiers(&cores, 0x1001), Some((1, 0x1000)));
+        assert_eq!(tiers(&cores, 0xfff), None);
+        assert_eq!(tiers(&[(0, 1), (0, 2)], 3), None);
+    }
+
+    #[test]
+    fn recording_requests_exclude_general_masks() {
+        for bit in 8..=12 { assert!(recording_mask(1 << bit)); }
+        assert!(recording_mask(0x1f00));
+        for mask in [0, 1, 1 << 13, 0x3fff, usize::MAX] { assert!(!recording_mask(mask)); }
+    }
+
+    #[test]
+    fn hybrid_keeps_real_critical_threads_on_p_cores() {
+        if mode() != Mode::Hybrid { return; }
+        let Some((p, e)) = hybrid() else { return };
+        for role in ["ordinary", "recording mask", "title main", "layer frame", "submit", "present", "recording"] {
+            std::thread::spawn(move || {
+                let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+                let current = || {
+                    let mut group = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+                    assert_ne!(get(current_thread(), &mut group), 0);
+                    group.mask
+                };
+                title_thread();
+                assert_eq!(current(), p | e);
+                let broad = GroupAffinity { mask: 0x3fff, group: 0, reserved: [0; 3] };
+                match role {
+                    "ordinary" => (),
+                    "recording mask" => {
+                        let asked = GroupAffinity { mask: 0x1f00, ..broad };
+                        assert_ne!(SetThreadGroupAffinity(current_thread(), &asked, std::ptr::null_mut()), 0);
+                    }
+                    "title main" => main_thread(),
+                    _ => pin_current(role),
+                }
+                let expected = if role == "ordinary" || (role == "recording mask" && !hybrid_recording_mask()) {
+                    p | e
+                } else {
+                    p
+                };
+                assert_eq!(current(), expected);
+                // Force the host mask wide, then ask from another thread. A stale
+                // or missing registration would now leave the worker on E cores.
+                let host_set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+                assert_eq!(host_set(current_thread(), p | e), expected);
+                let handle = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(current_thread()) }.try_clone_to_owned().unwrap();
+                std::thread::spawn(move || {
+                    let mut previous = broad;
+                    assert_ne!(SetThreadGroupAffinity(handle.as_raw_handle(), &broad, &mut previous), 0);
+                    assert_eq!(previous.mask, p | e);
+                }).join().unwrap();
+                assert_eq!(current(), expected, "{role}");
+                eprintln!("{role}: affinity {expected:#x}");
+            }).join().unwrap();
+        }
     }
 }

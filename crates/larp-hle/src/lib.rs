@@ -38,6 +38,8 @@ pub mod runtime;
 pub mod settings;
 
 pub use host::HostPolicy;
+#[cfg(all(feature = "diagnostics", feature = "app-allocator"))]
+pub use larp_gpu::Counting;
 pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;

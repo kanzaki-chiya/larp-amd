@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod i18n;
+pub mod key_hash;
 pub mod logging;
 pub mod pad;
 pub mod policy;

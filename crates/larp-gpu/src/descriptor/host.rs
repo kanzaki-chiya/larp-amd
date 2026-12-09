@@ -129,7 +129,7 @@ pub(crate) struct HostHeap {
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    changed: Mutex<crate::host::FastSet<u32, larp_core::key_hash::KeyBuild>>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -569,7 +569,7 @@ impl HostHeap {
             is_buffer: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            changed: Mutex::default(),
+            changed: Mutex::new(crate::host::FastSet::with_hasher(crate::host::submit_hash())),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1026,28 +1026,50 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        let fast = crate::perf_flags::submit_tables();
+        if fast
+            && (self.free.load(std::sync::atomic::Ordering::Relaxed) < n
+                || n >= self.too_long.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::DynamicRefused, 1);
+                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+            }
+            return None;
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
+        let found = if !enough {
+            None
+        } else if fast {
+            find_free_run(taken, *next as usize, n)
+        } else {
+            // Search from `next` on, then from the start.
+            let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
+            let mut run = 0;
+            let mut found = None;
+            let mut last = usize::MAX;
+            for at in starts {
+                // A run cannot wrap past the end.
+                if at != last.wrapping_add(1) {
+                    run = 0;
+                }
+                last = at;
+                run = if taken[at] { 0 } else { run + 1 };
+                if run == n {
+                    found = Some(at + 1 - n);
+                    break;
+                }
             }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+            found
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1334,7 +1356,17 @@ impl HostHeap {
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        if crate::perf_flags::submit_tables() {
+            let out: Vec<u32> = changed.drain().collect();
+            if changed.capacity() > crate::host::KEEP_BYTES / size_of::<u32>() {
+                changed.shrink_to_fit();
+            }
+            out
+        } else {
+            std::mem::replace(&mut *changed, crate::host::FastSet::with_hasher(crate::host::submit_hash()))
+                .into_iter()
+                .collect()
+        }
     }
 
     /// Whether title slot `index` is among those the next
@@ -1350,8 +1382,15 @@ impl HostHeap {
     /// does a slot written, and whatever looks at it then finds no view
     /// there. Counted.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
         FREED_SLOTS[0].fetch_add(1, Relaxed);
+        if crate::perf_flags::opt_view_mirror() {
+            let word = (index as usize) >> 6;
+            let bit = 1u64 << (index & 63);
+            if self.is_buffer.get(word).is_some_and(|w| w.load(Acquire) & bit == 0) {
+                return;
+            }
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
@@ -1414,13 +1453,13 @@ impl HostHeap {
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
             if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
             }
             buffers.insert(index);
             true
         } else {
             if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+                w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
             }
             buffers.remove(&index)
         };
@@ -3988,6 +4027,41 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
+/// Finds the first contiguous run of `n` false entries in `taken`,
+/// searching `start..len` first and then `0..start` without wrapping a run
+/// across the end of `taken`.
+fn find_free_run(taken: &[bool], start: usize, n: usize) -> Option<usize> {
+    if n == 0 || n > taken.len() {
+        return None;
+    }
+    let start = start.min(taken.len());
+    find_free_run_in(&taken[start..], n)
+        .map(|off| start + off)
+        .or_else(|| find_free_run_in(&taken[..start], n))
+}
+
+fn find_free_run_in(slice: &[bool], n: usize) -> Option<usize> {
+    if slice.len() < n {
+        return None;
+    }
+    if n == 1 {
+        return slice.iter().position(|&b| !b);
+    }
+    let mut i = 0;
+    let limit = slice.len() - n;
+    while i <= limit {
+        let Some(rel) = slice[i..=limit].iter().position(|&b| !b) else {
+            return None;
+        };
+        i += rel;
+        match slice[i + 1..i + n].iter().position(|&b| b) {
+            None => return Some(i),
+            Some(busy) => i += busy + 2,
+        }
+    }
+    None
+}
+
 /// Marks the dynamic slots `at..at + n` (from `base` on in `kept`) free
 /// and returns what they kept, for the caller to retire; `given` is told,
 /// under `next`'s lock, how many of them were taken.
@@ -4557,5 +4631,52 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+
+    #[test]
+    fn find_free_run_matches_ring_scan_semantics() {
+        fn reference(taken: &[bool], start: usize, n: usize) -> Option<usize> {
+            if n == 0 || n > taken.len() {
+                return None;
+            }
+            let start = start.min(taken.len());
+            let starts = (start..taken.len()).chain(0..start);
+            let mut run = 0;
+            let mut last = usize::MAX;
+            for at in starts {
+                if at != last.wrapping_add(1) {
+                    run = 0;
+                }
+                last = at;
+                run = if taken[at] { 0 } else { run + 1 };
+                if run == n {
+                    return Some(at + 1 - n);
+                }
+            }
+            None
+        }
+
+        // Edge cases: empty slice, n == 0, n > len, no wrap across end boundary.
+        assert_eq!(find_free_run(&[], 0, 1), None);
+        assert_eq!(find_free_run(&[false, false], 0, 0), None);
+        assert_eq!(find_free_run(&[false, false], 0, 3), None);
+        assert_eq!(find_free_run(&[false, true, true, false], 2, 2), None);
+        assert_eq!(find_free_run(&[false, false, true, false], 3, 2), Some(0));
+
+        // Exhaustive parity check over all patterns up to length 8.
+        for len in 1..=8 {
+            for mask in 0..(1u32 << len) {
+                let taken: Vec<bool> = (0..len).map(|i| (mask & (1 << i)) != 0).collect();
+                for start in 0..=len {
+                    for n in 0..=(len + 1) {
+                        assert_eq!(
+                            find_free_run(&taken, start, n),
+                            reference(&taken, start, n),
+                            "mismatch for taken={taken:?}, start={start}, n={n}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

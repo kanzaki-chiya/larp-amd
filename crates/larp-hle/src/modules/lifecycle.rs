@@ -355,9 +355,26 @@ pub fn wait_for_previous() {
     }
 }
 
+#[allow(unexpected_cfgs)]
+#[cfg(larp_pgo_gen)]
+fn flush_pgo_profile() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    // SAFETY: called once right before TerminateProcess during PGO profile collection.
+    let rc = unsafe { __llvm_profile_write_file() };
+    tracing::info!(rc, "pgo: flushed profile counters before exit");
+}
+
+#[allow(unexpected_cfgs)]
+#[cfg(not(larp_pgo_gen))]
+#[inline(always)]
+fn flush_pgo_profile() {}
+
 fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    flush_pgo_profile();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

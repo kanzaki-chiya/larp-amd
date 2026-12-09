@@ -5,6 +5,8 @@
 
 mod advisor;
 mod agility;
+#[cfg(all(windows, feature = "mimalloc"))]
+mod allocator;
 mod census;
 mod copyback;
 mod heap_events;
@@ -25,6 +27,14 @@ mod ziplogs;
 use std::path::PathBuf;
 
 use anyhow::Result;
+
+#[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+#[global_allocator]
+static ALLOCATOR: allocator::Allocator = allocator::Allocator;
+
+#[cfg(all(windows, feature = "mimalloc", feature = "diagnostics"))]
+#[global_allocator]
+static ALLOCATOR: larp_hle::Counting<allocator::Allocator> = larp_hle::Counting(allocator::Allocator);
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]

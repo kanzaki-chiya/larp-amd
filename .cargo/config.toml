@@ -1,3 +1,7 @@
+[alias]
+# Set RUSTFLAGS="-C target-cpu=native" in the build process.
+native-opt = "build --profile native-opt -p larp --features mimalloc"
+
 [env]
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's

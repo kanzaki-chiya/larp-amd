@@ -600,6 +600,7 @@ fn layout_name(layout: u32) -> String {
 /// What a title call states, read.
 #[derive(Default)]
 pub(crate) struct Read {
+    merge_globals: bool,
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
@@ -645,6 +646,7 @@ pub(crate) struct Read {
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
 /// outside the title's mappings, become [`FULL`] (counted).
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
+    read.merge_globals = crate::perf_flags::barrier_merge();
     read.kept.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
@@ -748,6 +750,37 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
 }
 
 impl Read {
+    /// Compact only the normalized global group emitted at this command
+    /// boundary. There are no intervening commands or layout transitions.
+    /// Keep the first occurrence and union just one side of the dependency:
+    /// unioning both would also order unrelated source/destination pairs.
+    fn merge_globals(&mut self) {
+        let mut used = 0;
+        for i in 0..self.kept.len() {
+            let next = self.kept[i];
+            let merged = self.kept[..used].iter_mut().any(|prev| {
+                if *prev == next { return true; }
+                if prev.access != next.access { return false; }
+                let side = if prev.sync[0] == next.sync[0] { 1 }
+                    else if prev.sync[1] == next.sync[1] { 0 }
+                    else { return false };
+                // global_takes depends only on the (identical) access pair.
+                if prev.sync.contains(&SYNC_NONE) || next.sync.contains(&SYNC_NONE)
+                    || prev.orders_indirect() != next.orders_indirect() || !prev.global_takes() {
+                    return false;
+                }
+                let union = prev.sync[side] | next.sync[side];
+                prev.sync[side] = if union & SYNC_ALL != 0 { SYNC_ALL } else { union };
+                true
+            });
+            if !merged {
+                self.kept[used] = next;
+                used += 1;
+            }
+        }
+        self.kept.truncate(used);
+    }
+
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
     /// that stands between them and the fetch: SyncAfter EXECUTE_INDIRECT gets
@@ -832,6 +865,7 @@ impl Read {
 
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
+        if self.merge_globals && self.kept.last() == Some(&g) { return; }
         self.kept.push(g);
     }
 
@@ -1070,6 +1104,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        if read.merge_globals && read.kept.len() > 1 {
+            read.merge_globals();
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1654,6 +1691,83 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_duplicates_and_destination_scopes() {
+        let copy = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COMMON] };
+        let shader = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], ..copy };
+        let mut r = Read { merge_globals: true, ..Default::default() };
+        for g in [copy, copy, shader, FULL, copy] { r.take(g); }
+        assert_eq!(r.kept, [copy, shader, FULL, copy]);
+        r.merge_globals();
+        assert_eq!(r.kept, [Global { sync: [SYNC_COPY, SYNC_COPY | SYNC_COMPUTE_SHADING], ..copy }, FULL]);
+        let mut off = Read::default();
+        for g in [copy, copy, shader] { off.take(g); }
+        assert_eq!(off.kept, [copy, copy, shader]);
+    }
+
+    #[test]
+    fn interleaved_globals_keep_first_position_and_union_either_scope() {
+        let a = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COMMON] };
+        let b = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COMMON; 2] };
+        let mut r = Read { kept: vec![a, b, a, b], ..Default::default() };
+        r.merge_globals();
+        assert_eq!(r.kept, [a, b]);
+        r.kept.extend([Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], ..a },
+                       Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], ..b }]);
+        r.merge_globals();
+        let both = SYNC_COPY | SYNC_COMPUTE_SHADING;
+        assert_eq!(r.kept, [Global { sync: [SYNC_COPY, both], ..a }, Global { sync: [both, SYNC_COPY], ..b }]);
+        r.kept.push(Global { sync: [SYNC_ALL, SYNC_COPY], ..b });
+        r.merge_globals();
+        assert_eq!(r.kept[1].sync, [SYNC_ALL, SYNC_COPY]);
+        let mut after = Read { kept: vec![Global { access: [ACCESS_COPY_DEST; 2], ..a },
+            Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST; 2] }], ..Default::default() };
+        after.merge_globals();
+        assert_eq!(after.kept[0].sync, [SYNC_COPY, SYNC_ALL]);
+        assert_eq!(after.kept.len(), 1);
+    }
+
+    #[test]
+    fn distinct_globals_cannot_widen_none_invalid_access_indirect_or_both_scopes() {
+        let base = Global { sync: [SYNC_COPY; 2], access: [ACCESS_COMMON; 2] };
+        for (a, b) in [
+            (base, Global { sync: [SYNC_NONE, SYNC_COPY], ..base }),
+            (base, Global { sync: [SYNC_COPY, SYNC_NONE], ..base }),
+            (base, Global { sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT], ..base }),
+            (base, Global { sync: [SYNC_COMPUTE_SHADING; 2], ..base }),
+        ].into_iter().chain([[ACCESS_NO_ACCESS; 2], [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE]].map(|access| {
+            (Global { access, ..base }, Global { access, sync: [SYNC_COMPUTE_SHADING, SYNC_COPY] })
+        })) {
+            let mut r = Read { kept: vec![a, FULL, b], ..Default::default() };
+            r.merge_globals();
+            assert_eq!(r.kept, [a, FULL, b]);
+        }
+    }
+
+    #[test]
+    fn none_incompatible_access_and_indirect_keep_their_meaning() {
+        let mut r = Read { merge_globals: true, ..Default::default() };
+        let shader = Global { sync: [SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE] };
+        let indirect = Global { sync: [SYNC_DEPTH_STENCIL, SYNC_EXECUTE_INDIRECT], access: [ACCESS_NO_ACCESS, ACCESS_INDIRECT_ARGUMENT] };
+        assert!(!shader.global_takes() && !indirect.global_takes());
+        r.take(Global { sync: [SYNC_NONE, SYNC_COPY], ..FULL });
+        r.take(Global { sync: [SYNC_COPY, SYNC_NONE], ..FULL });
+        assert_eq!(r.dropped, [1, 1]);
+        assert!(r.kept.is_empty());
+        r.take(shader);
+        r.take(indirect);
+        r.take(indirect);
+        assert!(r.orders_indirect);
+        r.widen();
+        r.host_access();
+        r.merge_globals();
+        assert_eq!(r.kept.len(), 2);
+        assert_eq!(r.kept[0].access, [ACCESS_COMMON; 2]);
+        assert_eq!(r.kept[1].access, [ACCESS_COMMON; 2]);
+        assert_eq!(r.kept[1].sync[1], SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING);
+        assert!(r.orders_indirect);
+    }
 
     #[test]
     fn copy_source_holds_only_compatible_layouts() {

@@ -43,7 +43,10 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, BuildHasherDefault, Hash};
+use std::sync::{LazyLock, RwLock, OnceLock};
+use larp_core::key_hash::{KeyBuild, KeyHasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
@@ -107,23 +110,44 @@ impl Live {
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+static TRACK: LazyLock<Shards<usize, &'static [std::sync::atomic::AtomicU64; 6]>> = LazyLock::new(Shards::new);
+
+#[repr(align(64))]
+struct Shard<K, V>(RwLock<HashMap<K, V, KeyBuild>>);
+
+struct Shards<K, V>(Box<[Shard<K, V>]>);
+
+impl<K: Hash + Eq, V: Copy> Shards<K, V> {
+    fn new() -> Self {
+        let fast = std::env::var_os("LARP_OPT_SUBRENDER_SHARDS").is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        let count = if fast { 64 } else { 1 };
+        Self((0..count).map(|_| Shard(RwLock::new(HashMap::with_hasher(KeyBuild::new(fast))))).collect())
+    }
+
+    fn shard(&self, key: &K) -> &RwLock<HashMap<K, V, KeyBuild>> {
+        let i = if self.0.len() == 1 { 0 } else { BuildHasherDefault::<KeyHasher>::default().hash_one(key) as usize & 63 };
+        &self.0[i].0
+    }
+
+    fn get_or_insert(&self, key: K, make: impl FnOnce() -> V) -> V {
+        let shard = self.shard(&key);
+        if let Some(v) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&key) { return *v; }
+        *shard.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(make)
+    }
+}
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
-    }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    let cells = TRACK.get_or_insert(entry, || Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let cells = TRACK.shard(&entry).read().unwrap_or_else(|e| e.into_inner()).get(&entry).copied();
+    if let Some(cells) = cells {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -137,7 +161,7 @@ struct View([u8; 32]);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.
-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
+static SHADOW_VIEWS: LazyLock<Shards<(usize, usize, usize), usize>> = LazyLock::new(Shards::new);
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -147,11 +171,7 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let view = SHADOW_VIEWS.get_or_insert(key, || Box::leak(Box::new(View([0; 32]))) as *mut View as usize);
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
@@ -625,6 +645,10 @@ fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
         return (most > BUILT).then_some(most);
     };
+    worker_count(&text, most)
+}
+
+fn worker_count(text: &str, most: usize) -> Option<usize> {
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
         Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
@@ -632,6 +656,35 @@ fn asked(most: usize) -> Option<usize> {
             tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_worker_counts() {
+        assert_eq!(worker_count("6", 8), Some(6));
+        assert_eq!(worker_count("8", 8), Some(8));
+        assert_eq!(worker_count("8", 6), None);
+        assert_eq!(worker_count("5", 8), None);
+    }
+
+    #[test]
+    fn concurrent_insertion_publishes_one_record() {
+        let table = Shards::new();
+        let start = std::sync::Barrier::new(8);
+        let made = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert_eq!(table.get_or_insert(0x1000usize, || made.fetch_add(1, Ordering::Relaxed)), 0);
+                });
+            }
+        });
+        assert_eq!(made.into_inner(), 1);
     }
 }
 

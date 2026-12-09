@@ -41,6 +41,7 @@ quote = "1"
 syn = { version = "2", features = ["full"] }
 
 [features]
+app-allocator = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.

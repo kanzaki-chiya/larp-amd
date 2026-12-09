@@ -1765,6 +1765,38 @@ pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
 }
 
+static ON_GPU_WORK_THREAD: OnceLock<fn(&'static str)> = OnceLock::new();
+
+/// Hybrid placement for layer frame workers and threads discovered in title GPU calls.
+pub fn on_gpu_work_thread(start: fn(&'static str)) {
+    let _ = ON_GPU_WORK_THREAD.set(start);
+}
+
+#[inline]
+pub(crate) fn gpu_work_thread(role: &'static str) {
+    thread_local! { static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    if !SEEN.get() {
+        SEEN.set(true);
+        if let Some(start) = ON_GPU_WORK_THREAD.get() { start(role); }
+    }
+}
+
+#[test]
+fn gpu_work_runs_the_placement_callback_once_per_thread() {
+    thread_local! { static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    on_gpu_work_thread(|_| CALLS.set(CALLS.get() + 1));
+    std::thread::scope(|scope| {
+        for role in ["recording", "submit", "present", "layer frame"] {
+            scope.spawn(move || {
+                gpu_work_thread(role);
+                for _ in 0..8 { gpu_work_thread("recording"); }
+                frame_thread();
+                assert_eq!(CALLS.get(), 1);
+            });
+        }
+    });
+}
+
 /// Called first by each of the layer's frame threads: the relay, its
 /// helper and the lander, the memory value watcher, the shadow refresh
 /// workers, the texture thread, the frame pacer. The layer's other
@@ -1774,6 +1806,7 @@ pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
+    gpu_work_thread("layer frame");
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
@@ -3801,8 +3834,14 @@ pub(crate) const KEEP_BYTES: usize = 256 << 10;
 /// addresses and small numbers the layer makes, each mixed once
 /// (`crate::descriptor::stage::KeyHasher`) in place of SipHash.
 pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stage::KeyHasher>;
-pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
-pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
+pub(crate) type FastMap<K, V, S = FastHash> = std::collections::HashMap<K, V, S>;
+pub(crate) type FastSet<K, S = FastHash> = std::collections::HashSet<K, S>;
+
+use larp_core::key_hash::KeyBuild;
+
+pub(crate) fn submit_hash() -> KeyBuild {
+    KeyBuild::new(crate::perf_flags::submit_tables())
+}
 
 /// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
 /// The elements are dropped in the same order either way.
@@ -4087,8 +4126,10 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(usize, u32)> {
-    flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect()
+fn flagged_pieces(flags: &[(usize, u32, bool)]) -> FastSet<(usize, u32), KeyBuild> {
+    let mut set = FastSet::with_hasher(submit_hash());
+    set.extend(flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)));
+    set
 }
 
 /// The most host lists in the air before the submitting thread waits for
@@ -8314,9 +8355,9 @@ impl Host {
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastSet::with_hasher(submit_hash());
             for plan in plans {
-                let flags: Vec<(usize, u32, bool)> = plan
+                let flags = plan
                     .ranges
                     .iter()
                     .flat_map(|r| {
@@ -8324,9 +8365,14 @@ impl Host {
                             let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| d != 0);
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, flagged)
                         })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                    });
+                let fetched = if crate::perf_flags::submit_tables() {
+                    let mut set = FastSet::with_hasher(submit_hash());
+                    set.extend(flags.filter(|f| f.2).map(|f| (f.0, f.1)));
+                    set
+                } else {
+                    flagged_pieces(&flags.collect::<Vec<_>>())
+                };
                 for r in &plan.ranges {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -8533,8 +8579,9 @@ impl Host {
                     return false;
                 }
                 // Pieces (copy, number) the compare flagged, with their ticket.
-                let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
-                let mut flags: Vec<(usize, u32, bool)> = Vec::new();
+                let mut tickets = FastMap::with_hasher(submit_hash());
+                // The ticket map already names exactly the flagged pieces.
+                let mut flags = (!crate::perf_flags::submit_tables()).then(Vec::new);
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -8552,26 +8599,26 @@ impl Host {
                             }
                             tickets.insert((copy, r.span.first + p), entry);
                         }
-                        flags.push((copy, r.span.first + p, flag != 0));
+                        if let Some(flags) = &mut flags {
+                            flags.push((copy, r.span.first + p, flag != 0));
+                        }
                     }
                 }
-                let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
+                let fetched = flags.as_deref().map(flagged_pieces);
+                let mut seen = FastSet::with_hasher(submit_hash());
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
                         let piece = r.span.first + p;
-                        if !fetched.contains(&(copy, piece)) {
+                        if fetched.as_ref().is_some_and(|set| !set.contains(&(copy, piece))) {
                             continue;
                         }
+                        let Some(&k) = tickets.get(&(copy, piece)) else { continue };
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo >= hi || !seen.insert((copy, lo, hi)) {
                             continue;
                         }
                         let from = inflight_piece_from(&r.span, p);
-                        let Some(&k) = tickets.get(&(copy, piece)) else {
-                            return false;
-                        };
                         if lo < from || (hi - from) as u64 > INFLIGHT_SLOT {
                             return false;
                         }
@@ -8788,7 +8835,7 @@ impl Host {
         &self,
         plan: &CardPlan,
         submitted: &mut [u64; 2],
-        seen: &mut std::collections::HashSet<(usize, usize, usize)>,
+        seen: &mut FastSet<(usize, usize, usize), KeyBuild>,
     ) {
         let _zone = larp_tracy::zone!("card copies back");
         if plan.ranges.is_empty() {
@@ -9762,7 +9809,12 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        thread_local! {
+            static SENT: std::cell::Cell<Option<FastSet<usize, KeyBuild>>> = const { std::cell::Cell::new(None) };
+        }
+        let reuse = crate::perf_flags::submit_tables();
+        let mut sent_objects = if reuse { SENT.take() } else { None }
+            .unwrap_or_else(|| FastSet::with_hasher(submit_hash()));
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -9770,7 +9822,7 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
@@ -9782,6 +9834,10 @@ impl Host {
             if !used.is_empty() {
                 crate::bufobj::submitting(used);
             }
+        }
+        if reuse && sent_objects.capacity() <= KEEP_BYTES / size_of::<usize>() {
+            sent_objects.clear();
+            SENT.set(Some(sent_objects));
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
@@ -10069,7 +10125,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, &mut submitted, &mut FastSet::with_hasher(submit_hash()));
         }
         let back = declared_writes(runs);
         hand_back(&back);
