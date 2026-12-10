@@ -96,11 +96,13 @@ struct Region {
     kind: u32,
     flags: u64,
     protect: u32,
+    #[cfg(feature = "diagnostics")]
     counts: [AtomicU64; COUNTS],
 }
 
 static REGIONS: RwLock<Vec<Region>> = RwLock::new(Vec::new());
 /// The same counts for memory in no reservation.
+#[cfg(feature = "diagnostics")]
 static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// The title's alias pool is owned by the GPU: its host copies are the
@@ -159,6 +161,15 @@ static ANY_OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// which every read of title memory calls): never set without the heap's
 /// hooks.
 static ANY_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TAKEN_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static TAKEN_MAX: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn regions_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_OPT_REGIONS_FAST", "indexed reservation queries")
+}
+
 /// Taken buffers now, and their bytes.
 static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The frame each taken buffer was taken in, by start: said with what met
@@ -471,6 +482,9 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if regions_fast() && (end <= TAKEN_MIN.load(Acquire) || at >= TAKEN_MAX.load(Acquire)) {
+        return false;
+    }
     meeting(&owned_map(), at, end).any(|r| r.2 == Owner::Taken)
 }
 
@@ -506,6 +520,10 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     TAKEN_NOW[0].fetch_add(1, Relaxed);
     TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
     ANY_OWNED.store(true, Release);
+    if regions_fast() {
+        TAKEN_MIN.store(start.min(TAKEN_MIN.load(Relaxed)), Release);
+        TAKEN_MAX.store(end.max(TAKEN_MAX.load(Relaxed)), Release);
+    }
     ANY_TAKEN.store(true, Release);
     true
 }
@@ -520,6 +538,16 @@ pub(crate) fn untake(start: usize) -> bool {
     let left = TAKEN_NOW[0].fetch_sub(1, Relaxed) - 1;
     TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
     ANY_OWNED.store(!owned.is_empty(), Release);
+    if regions_fast() {
+        if start == TAKEN_MIN.load(Relaxed) {
+            let first = owned.iter().find(|(_, v)| v.1 == Owner::Taken);
+            TAKEN_MIN.store(first.map_or(usize::MAX, |(&s, _)| s), Release);
+        }
+        if end == TAKEN_MAX.load(Relaxed) {
+            let last = owned.values().rev().find(|v| v.1 == Owner::Taken);
+            TAKEN_MAX.store(last.map_or(0, |v| v.0), Release);
+        }
+    }
     if left == 0 {
         ANY_TAKEN.store(false, Release);
     }
@@ -841,17 +869,19 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     committed_heap(base, len, kind, flags, protect);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
+        let changed = (r.protect ^ protect) & GPU_EXECUTE_READ != 0;
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
-        return;
+        if !changed { return; }
+    } else {
+        regions.push(Region {
+            base, len, kind, flags, protect,
+            #[cfg(feature = "diagnostics")]
+            counts: Default::default(),
+        });
     }
-    regions.push(Region {
-        base,
-        len,
-        kind,
-        flags,
-        protect,
-        counts: [const { AtomicU64::new(0) }; COUNTS],
-    });
+    if regions_fast() {
+        *EXECUTE.write().unwrap_or_else(|e| e.into_inner()) = execute_index(&regions);
+    }
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -860,6 +890,7 @@ fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
 
 /// The counters of the reservation `at` lies in, and where the next border
 /// of any reservation above `at` is.
+#[cfg(feature = "diagnostics")]
 fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
     let border = regions
         .iter()
@@ -872,6 +903,7 @@ fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
 
 /// One event at `from` with `bytes[from..to)` split at the borders of the
 /// reservations.
+#[cfg(feature = "diagnostics")]
 fn count(from: usize, to: usize, event: Count, bytes: Count) {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let mut at = from;
@@ -893,13 +925,68 @@ fn count(from: usize, to: usize, event: Count, bytes: Count) {
 /// memory.
 const GPU_EXECUTE_READ: u32 = 0x8000;
 
+/// Each boundary gives the furthest valid query end for a start from that
+/// boundary onwards (zero for a gap or a non-executable holder).
+static EXECUTE: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+fn execute_index(regions: &[Region]) -> Vec<(usize, usize)> {
+    use std::collections::BTreeSet;
+    let mut events = Vec::with_capacity(2 * regions.len());
+    for (i, r) in regions.iter().enumerate() {
+        events.push((r.base, true, i));
+        events.push((r.base + r.len, false, i));
+    }
+    events.sort_unstable();
+    let mut active = BTreeSet::new(); // (length, insertion order), like smallest()
+    let mut future: Vec<(usize, usize)> = Vec::new(); // decreasing address, increasing length
+    let mut index = Vec::new();
+    while let Some(&(at, _, _)) = events.last() {
+        let limit = active.first().map_or(0, |&(_, i): &(usize, usize)| {
+            let holder = &regions[i];
+            if holder.protect & GPU_EXECUTE_READ == 0 { return 0; }
+            let end = holder.base + holder.len;
+            let n = future.partition_point(|&(_, len)| len < holder.len);
+            if n == 0 { end } else { end.min(future[n - 1].0) }
+        });
+        index.push((at, limit));
+        // Cross this boundary moving left. A nearer start with a shorter
+        // (or equal) length supersedes farther starts for every threshold.
+        while events.last().is_some_and(|e| e.0 == at) {
+            let (_, start, i) = events.pop().unwrap();
+            let len = regions[i].len;
+            if start {
+                active.remove(&(len, i));
+                while future.last().is_some_and(|&(_, n)| n >= len) { future.pop(); }
+                future.push((at, len));
+            } else {
+                active.insert((len, i));
+            }
+        }
+    }
+    index.reverse();
+    index.dedup_by_key(|r| r.1);
+    index
+}
+
+fn execute_indexed(index: &[(usize, usize)], at: usize, end: usize) -> bool {
+    let n = index.partition_point(|&(start, _)| start <= at);
+    n != 0 && end <= index[n - 1].1
+}
+
 /// Whether all of `[at, at + len)` lies in one reservation labelled GPU
 /// execute-read that is the smallest holding each of its bytes (no
 /// reservation with labels of its own inside it meets the range).
 pub(crate) fn in_execute_read(at: usize, len: usize) -> bool {
     let end = at.saturating_add(len.max(1));
+    if regions_fast() {
+        return execute_indexed(&EXECUTE.read().unwrap_or_else(|e| e.into_inner()), at, end);
+    }
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(holder) = smallest(&regions, at) else {
+    execute_linear(&regions, at, end)
+}
+
+fn execute_linear(regions: &[Region], at: usize, end: usize) -> bool {
+    let Some(holder) = smallest(regions, at) else {
         return false;
     };
     holder.protect & GPU_EXECUTE_READ != 0
@@ -938,20 +1025,31 @@ pub(crate) fn describe(base: usize) -> String {
 
 /// A refresh of a host copy was asked about title memory `[from, from + len)`
 /// and took `us`. The time goes to the reservation the range starts in.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn refreshed(from: usize, len: usize, us: u64) {
     count(from, from + len, Count::Refreshes, Count::Asked);
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     counters(&regions, from).0[Count::RefreshUs as usize].fetch_add(us, Relaxed);
 }
 
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(crate) fn refreshed(_from: usize, _len: usize, _us: u64) {}
+
 /// Title memory `[from, to)` was read into a buffer's host copy.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn read(from: usize, to: usize) {
     count(from, to, Count::Reads, Count::Read);
 }
 
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(crate) fn read(_from: usize, _to: usize) {}
+
 /// Title memory `[from, to)` is read into a buffer's host copy for this
 /// reason (counted beside [`read`]; what no caller gives a reason for shows
 /// as the difference).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn why(from: usize, to: usize, why: Why) {
     #[cfg(feature = "diagnostics")]
     crate::finals::reading(match why {
@@ -969,12 +1067,21 @@ pub(crate) fn why(from: usize, to: usize, why: Why) {
     }
 }
 
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(crate) fn why(_from: usize, _to: usize, _why: Why) {}
+
 /// A refresh that starts at `from` spent `us` asking which pages were
 /// written.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn asked(from: usize, us: u64) {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     counters(&regions, from).0[Count::AskUs as usize].fetch_add(us, Relaxed);
 }
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(crate) fn asked(_from: usize, _us: u64) {}
 
 /// Reservations told since the start ([`reserved`]): what a list taken
 /// from [`with_flags`] is as old as.
@@ -1028,42 +1135,68 @@ pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
 
 /// `len` bytes at `from` were read by one of the two functions every read
 /// of title memory goes through (`crate::host::copy_mapped`, `read_into`).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn read_any(from: usize, len: usize) {
     count(from, from + len, Count::AllReads, Count::AllRead);
     #[cfg(feature = "diagnostics")]
     crate::finals::read(from, len);
 }
 
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(crate) fn read_any(_from: usize, _len: usize) {}
+
 /// Title memory `[from, from + len)` was compared with what shaders left in
 /// its host copy after a submission, and `written` bytes of it put back.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn compared(from: usize, len: usize, written: usize) {
     count(from, from + len, Count::Compares, Count::Compared);
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     counters(&regions, from).0[Count::WrittenBack as usize].fetch_add(written as u64, Relaxed);
 }
 
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(crate) fn compared(_from: usize, _len: usize, _written: usize) {}
+
 /// A refresh of a host copy of memory the GPU owns was
 /// asked for `[from, from + len)` and not made.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn kept(from: usize, len: usize) {
     count(from, from + len, Count::Kept, Count::KeptBytes);
 }
 
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(crate) fn kept(_from: usize, _len: usize) {}
+
 /// Shaders of a list may write `[from, from + len)` of
 /// a host copy of memory the GPU owns; nothing is snapshotted, compared or
 /// put back.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn unbacked(from: usize, len: usize) {
     count(from, from + len, Count::Unbacked, Count::UnbackedBytes);
 }
 
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(crate) fn unbacked(_from: usize, _len: usize) {}
+
 /// A GPU copy of the title's of `len` bytes from `src`
 /// to `dst` was done on the card between host copies; counted where the
 /// side the GPU owns is (the destination if both are).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn on_card(dst: usize, src: usize, len: usize) {
     let at = if owned(dst, len) { dst } else { src };
     count(at, at + len, Count::OnCard, Count::OnCardBytes);
 }
 
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(crate) fn on_card(_dst: usize, _src: usize, _len: usize) {}
+
 /// A copy done in title memory writes `[to, to + len)`.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn into(to: usize, len: usize) {
     if !touches_owned(to, len) {
         return;
@@ -1080,6 +1213,10 @@ pub(crate) fn into(to: usize, len: usize) {
         at = upto;
     }
 }
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+pub(crate) fn into(_to: usize, _len: usize) {}
 
 /// What still went through title memory where the GPU
 /// owns it, by kind ([`REFUSED_WORDS`]): left undone, or done as before
@@ -1272,6 +1409,7 @@ fn words(flags: u64, protect: u32) -> String {
 
 /// Logs the counts per frame, the reservations with most bytes read first,
 /// and once the whole table.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn log(frames: f64) {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     static TABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1410,6 +1548,45 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execute_index_matches_linear_for_overlapping_reservations() {
+        let mut seed = 76123u32;
+        let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed };
+        let mut regions = Vec::new();
+        for _ in 0..80 {
+            let base = (next() >> 16) as usize % 96;
+            let len = 1 + (next() >> 16) as usize % 32;
+            let protect = if next() & 1 == 0 { GPU_EXECUTE_READ } else { 0 };
+            regions.push(Region {
+                base, len, protect, kind: 0, flags: 0,
+                #[cfg(feature = "diagnostics")]
+                counts: Default::default(),
+            });
+            let index = execute_index(&regions);
+            for at in 0..130 {
+                for n in 0usize..36 {
+                    let end = at + n.max(1);
+                    assert_eq!(execute_indexed(&index, at, end), execute_linear(&regions, at, end), "{at}..{end}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_reindexes_protection_changes_and_nested_holders() {
+        let base = 0x5666_0000_0000usize;
+        reserved(base, 256, 0, 0, GPU_EXECUTE_READ, true);
+        assert!(in_execute_read(base, 256));
+        reserved(base + 32, 16, 0, 0, 0, true);
+        assert!(in_execute_read(base, 32));
+        assert!(!in_execute_read(base, 33));
+        assert!(!in_execute_read(base + 32, 0));
+        reserved(base + 32, 16, 0, 0, GPU_EXECUTE_READ, true);
+        assert!(in_execute_read(base + 32, 16));
+        assert!(!in_execute_read(base, 33));
+        assert!(in_execute_read(base + 48, 208));
+    }
 
     #[test]
     fn range_set_inline_and_overflow_contains_and_meets() {
@@ -1554,7 +1731,14 @@ mod tests {
         assert!(ANY_TAKEN.load(Acquire));
         assert!(in_taken(base, 0x1000));
         assert!(touches_taken(base + 0x800, 0x1000));
+        assert!(!touches_taken(base - 16, 16));
+        assert!(!touches_taken(base + 0x1000, 1));
+        assert!(take(base + 0x2000, 0x100));
+        assert!(touches_taken(base + 0x1fff, 2));
+        assert!(!touches_taken(base + 0x2100, 1));
         assert!(untake(base));
+        assert!(touches_taken(base + 0x2000, 0));
+        assert!(untake(base + 0x2000));
         assert!(!in_taken(base, 0x1000));
         assert!(!touches_taken(base, 0x1000));
         // (Not that `ANY_TAKEN` is clear: other tests of this binary take and
