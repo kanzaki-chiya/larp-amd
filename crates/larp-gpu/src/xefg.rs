@@ -1,4 +1,4 @@
-//! Intel XeSS frame generation (`LARP_XESS_FG=<2..4>`, the multiplier: 2x to 4x, within what the card offers) from
+//! Intel XeSS frame generation (`LARP_XESS_FG=<2..6>`, the multiplier: 2x to 6x, within what the card offers) from
 //! Intel's `libxess_fg.dll` and `libxell.dll` in `LARP_XESS_PATH`. Unlike [`crate::dlssfg`], whose own pacer shows
 //! the frames it generates, XeSS FG is a swap chain: Intel's proxy is made in place of ours ([`swap_chain`]) and
 //! generates and paces the frames itself at each present. It needs Intel's latency library (XeLL) beside it, whose
@@ -141,10 +141,10 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
+/// The multiplier asked for (`LARP_XESS_FG`: 2 to 6; anything else: off).
 fn asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
+    *ASKED.get_or_init(|| std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=6).contains(n)).unwrap_or(0))
 }
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
@@ -170,9 +170,35 @@ pub(crate) fn status() -> Option<(String, u32)> {
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
 }
 
+fn load_plugin() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    let Ok(path) = std::env::var("LARP_XESS_PLUGIN") else { return false };
+    let path = path.trim();
+    if path.is_empty() {
+        return false;
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated path for an opt-in user-supplied plugin loaded before XeLL/XeFG.
+    let module = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if module.is_null() {
+        tracing::warn!(path, "XeSS frame generation: plugin could not be loaded (LARP_XESS_PLUGIN)");
+        return false;
+    }
+    // SAFETY: a loaded module and NUL-terminated symbol name.
+    let init = unsafe { GetProcAddress(module, c"InitializeASI".as_ptr().cast()) };
+    if let Some(init_fn) = init {
+        // SAFETY: standard ASI entrypoint `extern "C" fn()`.
+        let init_asi: unsafe extern "C" fn() = unsafe { std::mem::transmute(init_fn) };
+        unsafe { init_asi() };
+    }
+    tracing::info!(path, init_asi = init.is_some(), "XeSS frame generation: loaded plugin (LARP_XESS_PLUGIN)");
+    true
+}
+
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     let dir = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()).ok_or("LARP_XESS_PATH unset")?;
+    let plugin_loaded = load_plugin();
     let open = |name: &str| -> Result<_, String> {
         let path = format!(r"{}\{name}", dir.trim_end_matches(['\\', '/']));
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
@@ -182,6 +208,17 @@ fn load() -> Result<Api, String> {
     };
     let xell = open("libxell.dll")?;
     let fg = open("libxess_fg.dll")?;
+    if plugin_loaded {
+        // ASI plugins defer in-memory patching off the Windows loader lock onto a watcher thread (~1-2s).
+        let wait_ms = std::env::var("LARP_XESS_PLUGIN_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2500);
+        if wait_ms > 0 {
+            tracing::info!(wait_ms, "XeSS frame generation: waiting for plugin initialization before creating swap chain");
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        }
+    }
     let find = |m, name: &CStr| -> Result<usize, String> {
         // SAFETY: a loaded module and a terminated name.
         unsafe { GetProcAddress(m, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("no {}", name.to_string_lossy()))
