@@ -2648,7 +2648,39 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+const HELD_LATELY: usize = 64;
+
+struct HeldLately([std::sync::atomic::AtomicUsize; HELD_LATELY]);
+
+impl Default for HeldLately {
+    fn default() -> Self { Self(std::array::from_fn(|_| Default::default())) }
+}
+
+impl HeldLately {
+    fn slot(&self, copy: usize, fast: bool) -> &std::sync::atomic::AtomicUsize {
+        let i = if fast { ((copy >> 6) ^ (copy >> 13)) & (HELD_LATELY - 1) } else { (copy >> 6) & 7 };
+        &self.0[i]
+    }
+
+    fn clear(&self) {
+        for slot in &self.0 { slot.store(0, Ordering::Relaxed); }
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    #[test]
+    fn all_64_slots_hit_then_reset() {
+        let cache = HeldLately::default();
+        let copies = std::array::from_fn::<_, 64, _>(|i| 0x202000 + (i << 6));
+        for ptr in copies { cache.slot(ptr, true).store(ptr, Ordering::Relaxed); }
+        for ptr in copies { assert_eq!(cache.slot(ptr, true).load(Ordering::Relaxed), ptr); }
+        cache.clear();
+        for ptr in copies { assert_eq!(cache.slot(ptr, true).load(Ordering::Relaxed), 0); }
+    }
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -2663,7 +2695,7 @@ pub(crate) struct HostList {
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
-    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    held_lately: HeldLately,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -11016,9 +11048,7 @@ impl HostList {
         {
             let mut deferred = self.deferred();
             deferred.clear();
-            for held in &self.held_lately {
-                held.store(0, Ordering::Relaxed);
-            }
+            self.held_lately.clear();
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -12167,7 +12197,7 @@ impl HostList {
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let lately = self.held_lately.slot(copy, crate::perf_flags::draw_scratch());
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
@@ -13101,7 +13131,7 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     crate::vmcalls::timed(
         || unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) },
         |_| crate::vmcalls::Vm::Read,
-    ) != 0
+    ) != 0 && done == len
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]

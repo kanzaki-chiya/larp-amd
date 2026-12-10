@@ -1267,7 +1267,8 @@ fn back_piece(
     let last = last_difference(host, old).unwrap_or(first);
     let n = last + 1 - first;
     let (host, old) = (&mut host[first..=last], &old[first..=last]);
-    title.clear();
+    // A successful read fills the initialized slice. Failure discards it.
+    if !crate::perf_flags::draw_scratch() { title.clear(); }
     title.resize(n, 0);
     if !read(first, title) {
         return None;
@@ -3259,7 +3260,7 @@ impl Shadow {
         let last = last_difference(gpu, old).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
-        title.clear();
+        if !crate::perf_flags::draw_scratch() { title.clear(); }
         title.resize(n, 0);
         let mut written = 0;
         if crate::host::read_into((start + at) as *const u8, title) {

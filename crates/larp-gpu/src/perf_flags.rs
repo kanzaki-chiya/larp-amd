@@ -68,3 +68,9 @@ pub(crate) fn opt_release_held() -> bool {
         "non-blocking release_held + bounded COM reaper",
     )
 }
+
+#[inline]
+pub(crate) fn draw_scratch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_DRAW_SCRATCH", "reuse draw scratch and held copy slots")
+}

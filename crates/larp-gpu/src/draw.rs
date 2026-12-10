@@ -775,12 +775,14 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
+    kinds: Vec<Option<ResourceType>>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -789,6 +791,8 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
+        kinds.reuse();
     }
 }
 
@@ -5065,11 +5069,15 @@ impl State {
         let mut selected = std::mem::take(&mut self.scratch.selected);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
+        let mut kinds = std::mem::take(&mut self.scratch.kinds);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
+        self.scratch.kinds = kinds;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -5100,7 +5108,10 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed, kinds): (
+            &mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>,
+            &mut Vec<(u32, ResourceType)>, &mut Vec<Option<ResourceType>>,
+        ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5215,16 +5226,27 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            let fast = crate::perf_flags::draw_scratch();
+            let mut local_views = Vec::new();
+            let viewed = if fast { &mut *viewed } else { &mut local_views };
+            viewed.clear();
+            let byte_view = |built: &Built, k: TableSlot| {
+                let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                if !(table_plan.every_slot || slot) || !reads.has(u32::from(k)) { return None; }
+                let entry = built.at.get(k as usize)?.checked_sub(1)?;
+                Some((u32::from(k), entry_kind(*built.entries.get(usize::from(entry))?)))
+            };
+            let stream = fast && twins.is_empty();
+            let mut num_views = 0;
+            if !fast || !built.bytes.is_empty() {
+                let views = built.bytes.iter().filter_map(|&k| byte_view(built, k));
+                if stream { num_views = views.count(); } else {
+                    viewed.extend(views);
+                    num_views = viewed.len();
+                }
+            }
+            let byte_slots = built.bytes.len();
+            if twins.is_empty() && num_views == 0 && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -5243,14 +5265,16 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                let kinds: Vec<Option<ResourceType>> = twins
-                    .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
-                    .collect();
+                let mut local_kinds = Vec::new();
+                let kinds = if fast { &mut *kinds } else { &mut local_kinds };
+                kinds.clear();
                 if !twins.is_empty() {
+                    kinds.extend(twins.iter().map(|(k, ..)| {
+                        built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))
+                    }));
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
-                for ((k, view, twin), kind) in twins.iter().zip(kinds) {
+                for ((k, view, twin), kind) in twins.iter().zip(kinds.iter().copied()) {
                     let Some(kind) = kind else {
                         continue;
                     };
@@ -5260,9 +5284,16 @@ impl State {
                     }
                 }
                 if table_plan.every_slot {
-                    crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
+                    crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, num_views as u64);
                 }
-                for (k, kind) in viewed {
+                // With no twins, read byte-view keys in place and end each borrow
+                // before view_entry needs mutable access to the state.
+                for i in 0..if stream && num_views > 0 { byte_slots } else { viewed.len() } {
+                    let (k, kind) = if stream {
+                        let built = self.built_ref(compute, at);
+                        let Some(view) = byte_view(built, built.bytes[i]) else { continue };
+                        view
+                    } else { viewed[i] };
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -6971,6 +7002,11 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 impl Built {
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
+        if crate::perf_flags::draw_scratch() && !self.entries.iter().any(|e| e & OWED != 0) {
+            self.owed = 0;
+            if !self.owing.is_empty() { self.owing.clear(); }
+            return;
+        }
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
@@ -7419,6 +7455,23 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owe_tracks_marked_entries_across_rebuilds() {
+        let mut built = Built { words: vec![0; 130], entries: vec![0, 66, 129], ..Default::default() };
+        built.owe();
+        assert_eq!(built.owed, 0);
+        if crate::perf_flags::draw_scratch() { assert_eq!(built.owing.capacity(), 0); }
+        built.entries[2] |= OWED;
+        built.owe();
+        assert_eq!(built.owed, 1);
+        assert!(built.owes(129));
+        assert!(!built.owes(66));
+        built.entries[2] &= !OWED;
+        built.owe();
+        assert_eq!(built.owed, 0);
+        assert!(!built.owes(129));
+    }
 
     /// The range guard's `first + count` is added in u32: a near-max `first`
     /// plus a small `count` wraps to a small range, so the guard passes and
