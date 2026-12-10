@@ -1601,6 +1601,7 @@ fn batch_shadow_chunks<T>(
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    prune_stale_snapshot();
     if LOOSE_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -3419,6 +3420,158 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 /// ([`buffers_mut`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
+/// Immutable flat copy of [`BUFFERS`] for lock-free reads (`LARP_OPT_SHADOW_RCU`).
+/// `starts` and `ends` live in compact parallel arrays so binary search and the
+/// 64-entry backward scan stay inside L1/L2 cache without touching `Arc` fields.
+struct FlatEntry {
+    shadow: Option<Arc<Shadow>>,
+    object: Option<Arc<crate::bufobj::Object>>,
+}
+
+pub(crate) struct FlatBuffers {
+    opened: u64,
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+    entries: Vec<FlatEntry>,
+}
+
+impl FlatBuffers {
+    fn from_map(map: &Buffers, opened: u64) -> Self {
+        let len = map.len();
+        let mut starts = Vec::with_capacity(len);
+        let mut ends = Vec::with_capacity(len);
+        let mut entries = Vec::with_capacity(len);
+        for (&(start, _), e) in map {
+            starts.push(start);
+            ends.push(e.end);
+            entries.push(FlatEntry {
+                shadow: e.shadow.clone(),
+                object: e.object.clone(),
+            });
+        }
+        Self { opened, starts, ends, entries }
+    }
+
+    #[inline]
+    fn holding(&self, address: u64, end: u64) -> Option<usize> {
+        let upper = self.starts.partition_point(|&s| s <= address);
+        let low = upper.saturating_sub(64);
+        for idx in (low..upper).rev() {
+            if self.ends[idx] >= end {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn holding_span(&self, address: u64, end: u64) -> Option<(usize, u64, u64)> {
+        let upper = self.starts.partition_point(|&s| s <= address);
+        if upper == 0 {
+            return None;
+        }
+        let from = self.starts[upper - 1];
+        let low = upper.saturating_sub(64);
+        let mut passed = 0u64;
+        for idx in (low..upper).rev() {
+            let e_end = self.ends[idx];
+            if e_end >= end {
+                let until = self.starts.get(upper).copied().unwrap_or(u64::MAX);
+                return Some((idx, from.max(passed), until));
+            }
+            passed = passed.max(e_end);
+        }
+        None
+    }
+
+    #[inline]
+    fn meets_registered(&self, start: u64, end: u64) -> bool {
+        let upper = self.starts.partition_point(|&s| s < end);
+        let low = upper.saturating_sub(256);
+        for idx in (low..upper).rev() {
+            if self.ends[idx] > start {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn longest_at(&self, base: u64) -> Option<u64> {
+        let mut i = self.starts.partition_point(|&s| s < base);
+        let mut best: Option<u64> = None;
+        while i < self.starts.len() && self.starts[i] == base {
+            let e_end = self.ends[i];
+            best = Some(best.map_or(e_end, |b| b.max(e_end)));
+            i += 1;
+        }
+        best
+    }
+}
+
+static SNAP: RwLock<Option<Arc<FlatBuffers>>> = RwLock::new(None);
+
+thread_local! {
+    static TLS_SNAP: std::cell::RefCell<Option<std::rc::Rc<Arc<FlatBuffers>>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn prune_stale_snapshot() {
+    let opened = OPENED.load(Ordering::Acquire);
+    let stale = SNAP
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.opened != opened);
+    if stale {
+        let mut slot = SNAP.write().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|s| s.opened != OPENED.load(Ordering::Acquire)) {
+            *slot = None;
+        }
+    }
+}
+
+#[inline]
+fn flat_snapshot(opened: u64) -> std::rc::Rc<Arc<FlatBuffers>> {
+    if let Some(hit) = TLS_SNAP.with_borrow(|slot| {
+        slot.as_ref().filter(|s| s.opened == opened).map(std::rc::Rc::clone)
+    }) {
+        return hit;
+    }
+    refresh_snapshot(opened)
+}
+
+#[cold]
+fn refresh_snapshot(opened: u64) -> std::rc::Rc<Arc<FlatBuffers>> {
+    if let Some(global) = SNAP
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|s| s.opened == opened)
+        .cloned()
+    {
+        let rc = std::rc::Rc::new(global);
+        TLS_SNAP.with_borrow_mut(|slot| *slot = Some(std::rc::Rc::clone(&rc)));
+        return rc;
+    }
+    // Linearizability: `OPENED` is only incremented while holding `BUFFERS.write()`,
+    // so reading `OPENED` while holding `BUFFERS.read()` captures the exact version
+    // matching the map contents.
+    let built = {
+        let map = buffers();
+        let now = OPENED.load(Ordering::Acquire);
+        Arc::new(FlatBuffers::from_map(&map, now))
+    };
+    {
+        let mut slot = SNAP.write().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_none_or(|s| s.opened < built.opened) {
+            *slot = Some(Arc::clone(&built));
+        }
+    }
+    let rc = std::rc::Rc::new(built);
+    TLS_SNAP.with_borrow_mut(|slot| *slot = Some(std::rc::Rc::clone(&rc)));
+    rc
+}
+
 /// An answer of [`lookup`] a thread keeps: while the table is as it was
 /// (`opened`), every ask `[address, end)` with `from <= address < until` and
 /// `end <= self.end` finds the same buffer, whose copy is `copy`, the fed
@@ -3452,6 +3605,7 @@ struct Kept {
 /// what outlives the ask or leaves the thread.
 pub(crate) enum Found {
     Kept(std::rc::Rc<Arc<Shadow>>),
+    Snap(std::rc::Rc<Arc<FlatBuffers>>, usize),
     Shared(Arc<Shadow>),
 }
 
@@ -3461,6 +3615,7 @@ impl std::ops::Deref for Found {
     fn deref(&self) -> &Arc<Shadow> {
         match self {
             Found::Kept(copy) => copy,
+            Found::Snap(snap, idx) => snap.entries[*idx].shadow.as_ref().expect("Snap entry has shadow"),
             Found::Shared(copy) => copy,
         }
     }
@@ -3471,6 +3626,7 @@ impl Found {
     pub(crate) fn shared(self) -> Arc<Shadow> {
         match self {
             Found::Kept(copy) => Arc::clone(&copy),
+            Found::Snap(snap, idx) => Arc::clone(snap.entries[idx].shadow.as_ref().expect("Snap entry has shadow")),
             Found::Shared(copy) => copy,
         }
     }
@@ -3574,6 +3730,10 @@ pub(crate) fn register_object(object: Arc<crate::bufobj::Object>) {
 /// len)`.
 pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
     let (start, end) = (start as u64, (start + len.max(1)) as u64);
+    if crate::perf_flags::shadow_rcu() {
+        let opened = OPENED.load(Ordering::Acquire);
+        return flat_snapshot(opened).meets_registered(start, end);
+    }
     buffers().range(..(end, 0)).rev().take(256).any(|(_, e)| e.end > start)
 }
 
@@ -4057,6 +4217,35 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
+    // Lock-free RCU flat snapshot fast path: zero RwLock contention, zero BTreeMap
+    // pointer chasing, and zero Arc refcount traffic when the shadow already exists.
+    if crate::perf_flags::shadow_rcu() {
+        let snap = flat_snapshot(opened);
+        if let Some((idx, from, until)) = snap.holding_span(address, end) {
+            let entry = &snap.entries[idx];
+            if let Some(shadow) = &entry.shadow {
+                if entry.object.is_none() && shadow.fed {
+                    #[cfg(feature = "diagnostics")]
+                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    keep(Kept {
+                        opened: snap.opened,
+                        from,
+                        until,
+                        end: snap.ends[idx],
+                        copy: std::rc::Rc::new(Arc::clone(shadow)),
+                    });
+                }
+                match &entry.object {
+                    Some(object) if object.in_class() => return Some(Found::Snap(snap, idx)),
+                    Some(_) if shadow.uploaded.is_some() => {}
+                    _ => {
+                        note_small(shadow);
+                        return Some(Found::Snap(snap, idx));
+                    }
+                }
+            }
+        }
+    }
     lookup(address, len, end).map(Found::Shared)
 }
 
@@ -4210,6 +4399,21 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     // (A kept answer: a registered buffer holds it.)
     if kept(base, end, |_| ()).is_some() {
         return width;
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::perf_flags::shadow_rcu() {
+        let opened = OPENED.load(Ordering::Acquire);
+        let snap = flat_snapshot(opened);
+        if snap.holding(base, end).is_some() {
+            return width;
+        }
+        let Some(entry_end) = snap.longest_at(base) else {
+            return width;
+        };
+        let len = entry_end - base;
+        let padded = len.next_multiple_of(16) == width;
+        let inside = read_end <= entry_end;
+        return if padded && inside { len } else { width };
     }
     let map = buffers();
     if holding(&map, base, end).is_some() {
@@ -5350,5 +5554,102 @@ mod let_go_idle_tests {
              old_per_item p50={rp50:.2}us p95={rp95:.2}us p99={rp99:.2}us allocs={old_allocs} bytes={old_bytes} | \
              new_batched p50={bp50:.2}us p95={bp95:.2}us p99={bp99:.2}us allocs={new_allocs} bytes={new_bytes} max_batch_bytes={new_max_batch_bytes}"
         );
+    }
+}
+
+#[cfg(test)]
+mod shadow_rcu_tests {
+    use super::*;
+
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state
+    }
+
+    #[test]
+    fn flat_buffers_matches_btree_on_20k_overlapping_queries() {
+        let mut seed = 0x5EED_C0DE_1234_5678u64;
+        let mut map = Buffers::new();
+        for i in 0..300usize {
+            let start = ((lcg(&mut seed) >> 20) % 4096) * 256;
+            let len = (((lcg(&mut seed) >> 20) % 64) + 1) * 256;
+            map.insert(
+                (start, i),
+                Entry { end: start + len, shadow: None, taken: false, upload: false, object: None },
+            );
+        }
+        let flat = FlatBuffers::from_map(&map, 42);
+        let keys: Vec<(u64, usize)> = map.keys().copied().collect();
+
+        for _ in 0..20_000 {
+            let addr = ((lcg(&mut seed) >> 20) % 4200) * 128;
+            let len = (((lcg(&mut seed) >> 20) % 32) + 1) * 64;
+            let end = addr + len;
+
+            let exp_h = holding(&map, addr, end);
+            let got_h = flat.holding(addr, end).map(|idx| keys[idx]);
+            assert_eq!(got_h, exp_h, "holding mismatch at {addr:#x}..{end:#x}");
+
+            let exp_s = holding_span(&map, addr, end);
+            let got_s = flat.holding_span(addr, end).map(|(idx, f, u)| (keys[idx], f, u));
+            assert_eq!(got_s, exp_s, "holding_span mismatch at {addr:#x}..{end:#x}");
+
+            let exp_m = map.range(..(end, 0)).rev().take(256).any(|(_, e)| e.end > addr);
+            let got_m = flat.meets_registered(addr, end);
+            assert_eq!(got_m, exp_m, "meets_registered mismatch at {addr:#x}..{end:#x}");
+
+            let exp_l = map.range((addr, 0)..=(addr, usize::MAX)).map(|(_, e)| e.end).max();
+            let got_l = flat.longest_at(addr);
+            assert_eq!(got_l, exp_l, "longest_at mismatch at {addr:#x}");
+        }
+    }
+
+    #[test]
+    fn rcu_snapshot_stays_linearizable_under_concurrent_writes() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(Barrier::new(7));
+        let mut readers = Vec::new();
+        for _ in 0..6 {
+            let stop = Arc::clone(&stop);
+            let ready = Arc::clone(&ready);
+            readers.push(std::thread::spawn(move || {
+                ready.wait();
+                let mut hits = 0usize;
+                loop {
+                    let opened = OPENED.load(Ordering::Acquire);
+                    let snap = flat_snapshot(opened);
+                    assert!(snap.opened >= opened);
+                    let _ = snap.meets_registered(0x1000_0000, 0x1000_1000);
+                    hits += 1;
+                    if stop.load(Ordering::Relaxed) && hits >= 32 {
+                        break;
+                    }
+                }
+                hits
+            }));
+        }
+        ready.wait();
+        for round in 0..80u64 {
+            let base = 0x7000_0000_0000u64 + round * 0x1000;
+            {
+                let mut map = buffers_mut();
+                map.insert(
+                    (base, 0xBEEF),
+                    Entry { end: base + 0x800, shadow: None, taken: false, upload: false, object: None },
+                );
+            }
+            std::thread::yield_now();
+            {
+                let mut map = buffers_mut();
+                map.remove(&(base, 0xBEEF));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
+        prune_stale_snapshot();
     }
 }

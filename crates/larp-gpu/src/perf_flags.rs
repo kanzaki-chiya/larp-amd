@@ -74,3 +74,9 @@ pub(crate) fn draw_scratch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_DRAW_SCRATCH", "reuse draw scratch and held copy slots")
 }
+
+#[inline]
+pub(crate) fn shadow_rcu() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_SHADOW_RCU", "lock-free RCU flat snapshot for shadow buffer lookups")
+}
