@@ -255,6 +255,12 @@ pub extern "system" fn XApuEnqueueCommand(
     command: *const CommandId,
     total: *mut u32,
 ) -> HRESULT {
+    thread_local! {
+        static PLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !PLACED.with(|c| c.replace(true)) {
+        super::placement::background_thread("audio apu/opus");
+    }
     if handle.is_null() || command.is_null() {
         return E_INVALIDARG;
     }

@@ -364,6 +364,48 @@ pub fn main_thread() {
     }
 }
 
+fn hybrid_bg_e() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_HYBRID_BG_E")
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        tracing::info!(on, "perf: bind hybrid background/audio threads to E cores (LARP_HYBRID_BG_E)");
+        on
+    })
+}
+
+/// In `Mode::Hybrid`, binds a non-critical background or audio thread strictly
+/// to E cores (`E` mask) so heavy audio/DSP/XMA/Opus/DirectStorage work does
+/// not preempt or pollute L2 cache on P cores reserved for main/submit/recording.
+/// Never overrides a thread already pinned to P cores in `PINNED_IDS`.
+pub fn background_thread(role: &'static str) {
+    if mode() != Mode::Hybrid || !hybrid_bg_e() {
+        return;
+    }
+    let Some((_, e)) = hybrid() else { return };
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::{GetThreadId, WaitForSingleObject};
+
+    let thread = current_thread();
+    let id = unsafe { GetThreadId(thread) };
+    {
+        let mut live = PINNED_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|(_, handle)| unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_TIMEOUT });
+        if id != 0 && live.iter().any(|(tid, _)| *tid == id) {
+            // Already a critical P-core thread; leave it on P cores.
+            return;
+        }
+    }
+    let target = GroupAffinity { mask: e, group: 0, reserved: [0; 3] };
+    let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
+    let done = set(thread, &target, std::ptr::null_mut());
+    if done == 0 {
+        tracing::warn!(id, role, error = %std::io::Error::last_os_error(), "thread placement: hybrid E-core bind refused");
+    } else {
+        tracing::info!(id, role, "thread placement: background thread bound to E={e:#x}");
+    }
+}
+
 fn pin_current(role: &'static str) {
     if let Some((p, _)) = hybrid() {
         let asked = GroupAffinity { mask: p, group: 0, reserved: [0; 3] };

@@ -59,42 +59,37 @@ fn dsp_gain() -> f32 {
     })
 }
 
-#[derive(Clone, Copy, Default)]
-struct Complex {
-    re: f32,
-    im: f32,
+fn dsp_simd_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_OPT_DSP_SIMD")
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        tracing::info!(on, "perf: AVX2/FMA SoA SIMD audio DSP convolution & FFT (LARP_OPT_DSP_SIMD)");
+        on
+    })
 }
 
-impl Complex {
-    const ZERO: Self = Self { re: 0.0, im: 0.0 };
-
-    #[inline]
-    fn conj(self) -> Self {
-        Self {
-            re: self.re,
-            im: -self.im,
-        }
+#[inline]
+fn use_avx2_fma() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        static HAS: OnceLock<bool> = OnceLock::new();
+        dsp_simd_on() && *HAS.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        })
     }
-
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        Self {
-            re: self.re * rhs.re - self.im * rhs.im,
-            im: self.re * rhs.im + self.im * rhs.re,
-        }
-    }
-
-    #[inline]
-    fn mul_add_to(&self, rhs: Self, acc: &mut Self) {
-        acc.re += self.re * rhs.re - self.im * rhs.im;
-        acc.im += self.re * rhs.im + self.im * rhs.re;
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
     }
 }
 
 struct FftPlan {
     bit_rev: [u16; FFT_SIZE],
-    fwd_twiddles: Vec<Complex>,
-    inv_twiddles: Vec<Complex>,
+    fwd_re: Vec<f32>,
+    fwd_im: Vec<f32>,
+    inv_re: Vec<f32>,
+    inv_im: Vec<f32>,
 }
 
 static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
@@ -106,75 +101,169 @@ fn fft_plan() -> &'static FftPlan {
         for i in 0..FFT_SIZE {
             bit_rev[i] = (i as u16).reverse_bits() >> shift;
         }
-        let mut fwd_twiddles = Vec::with_capacity(FFT_SIZE - 1);
-        let mut inv_twiddles = Vec::with_capacity(FFT_SIZE - 1);
+        let mut fwd_re = Vec::with_capacity(FFT_SIZE - 1);
+        let mut fwd_im = Vec::with_capacity(FFT_SIZE - 1);
+        let mut inv_re = Vec::with_capacity(FFT_SIZE - 1);
+        let mut inv_im = Vec::with_capacity(FFT_SIZE - 1);
         for stage in 0..FFT_LOG2 {
             let half = 1usize << stage;
             let len = (half << 1) as f64;
             for k in 0..half {
                 let angle = 2.0 * std::f64::consts::PI * (k as f64) / len;
                 let (sin, cos) = angle.sin_cos();
-                fwd_twiddles.push(Complex {
-                    re: cos as f32,
-                    im: -sin as f32,
-                });
-                inv_twiddles.push(Complex {
-                    re: cos as f32,
-                    im: sin as f32,
-                });
+                fwd_re.push(cos as f32);
+                fwd_im.push(-sin as f32);
+                inv_re.push(cos as f32);
+                inv_im.push(sin as f32);
             }
         }
         FftPlan {
             bit_rev,
-            fwd_twiddles,
-            inv_twiddles,
+            fwd_re,
+            fwd_im,
+            inv_re,
+            inv_im,
         }
     })
 }
 
-/// In-place radix-2 DIT FFT (unnormalized for both forward and inverse).
-fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn fft_butterfly_avx2(
+    re: &mut [f32; FFT_SIZE],
+    im: &mut [f32; FFT_SIZE],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    half: usize,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let step = half << 1;
+    let re_ptr = re.as_mut_ptr();
+    let im_ptr = im.as_mut_ptr();
+    let wr_ptr = tw_re.as_ptr();
+    let wi_ptr = tw_im.as_ptr();
+    let mut block_start = 0usize;
+    while block_start < FFT_SIZE {
+        let mut k = 0usize;
+        while k < half {
+            let i0 = block_start + k;
+            let i1 = i0 + half;
+            unsafe {
+                let ur = _mm256_loadu_ps(re_ptr.add(i0));
+                let ui = _mm256_loadu_ps(im_ptr.add(i0));
+                let vr = _mm256_loadu_ps(re_ptr.add(i1));
+                let vi = _mm256_loadu_ps(im_ptr.add(i1));
+                let wr = _mm256_loadu_ps(wr_ptr.add(k));
+                let wi = _mm256_loadu_ps(wi_ptr.add(k));
+                // t = v * w
+                let tr = _mm256_fmsub_ps(vr, wr, _mm256_mul_ps(vi, wi));
+                let ti = _mm256_fmadd_ps(vr, wi, _mm256_mul_ps(vi, wr));
+                _mm256_storeu_ps(re_ptr.add(i0), _mm256_add_ps(ur, tr));
+                _mm256_storeu_ps(im_ptr.add(i0), _mm256_add_ps(ui, ti));
+                _mm256_storeu_ps(re_ptr.add(i1), _mm256_sub_ps(ur, tr));
+                _mm256_storeu_ps(im_ptr.add(i1), _mm256_sub_ps(ui, ti));
+            }
+            k += 8;
+        }
+        block_start += step;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn mac_bins_avx2(
+    acc_re: &mut [f32],
+    acc_im: &mut [f32],
+    x_re: &[f32],
+    x_im: &[f32],
+    ir_re: &[f32],
+    ir_im: &[f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let mut b = 0usize;
+    while b < HALF_BINS {
+        unsafe {
+            let ar = _mm256_loadu_ps(acc_re.as_ptr().add(b));
+            let ai = _mm256_loadu_ps(acc_im.as_ptr().add(b));
+            let xr = _mm256_loadu_ps(x_re.as_ptr().add(b));
+            let xi = _mm256_loadu_ps(x_im.as_ptr().add(b));
+            let hr = _mm256_loadu_ps(ir_re.as_ptr().add(b));
+            let hi = _mm256_loadu_ps(ir_im.as_ptr().add(b));
+            // acc.re += xr * hr - xi * hi; acc.im += xr * hi + xi * hr
+            let nr = _mm256_fnmadd_ps(xi, hi, _mm256_fmadd_ps(xr, hr, ar));
+            let ni = _mm256_fmadd_ps(xi, hr, _mm256_fmadd_ps(xr, hi, ai));
+            _mm256_storeu_ps(acc_re.as_mut_ptr().add(b), nr);
+            _mm256_storeu_ps(acc_im.as_mut_ptr().add(b), ni);
+        }
+        b += 8;
+    }
+}
+
+/// In-place radix-2 DIT FFT on SoA buffers (unnormalized for both forward and inverse).
+fn fft(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool, simd: bool) {
     let plan = fft_plan();
     for i in 0..FFT_SIZE {
         let j = plan.bit_rev[i] as usize;
         if i < j {
-            buf.swap(i, j);
+            re.swap(i, j);
+            im.swap(i, j);
         }
     }
-    let twiddles_all = if inverse {
-        &plan.inv_twiddles
+    let (tw_re_all, tw_im_all) = if inverse {
+        (&plan.inv_re, &plan.inv_im)
     } else {
-        &plan.fwd_twiddles
+        (&plan.fwd_re, &plan.fwd_im)
     };
     for stage in 0..FFT_LOG2 {
         let half = 1usize << stage;
+        let tw_re = &tw_re_all[(half - 1)..(half - 1 + half)];
+        let tw_im = &tw_im_all[(half - 1)..(half - 1 + half)];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if simd && half >= 8 {
+            // SAFETY: caller verified AVX2+FMA support and `half` is a multiple of 8 <= FFT_SIZE/2.
+            unsafe { fft_butterfly_avx2(re, im, tw_re, tw_im, half) };
+            continue;
+        }
+        let _ = simd;
         let step = half << 1;
-        let twiddles = &twiddles_all[(half - 1)..(half - 1 + half)];
         for block_start in (0..FFT_SIZE).step_by(step) {
             for k in 0..half {
                 let i0 = block_start + k;
                 let i1 = i0 + half;
-                let t = buf[i1].mul(twiddles[k]);
-                let u = buf[i0];
-                buf[i0] = Complex {
-                    re: u.re + t.re,
-                    im: u.im + t.im,
-                };
-                buf[i1] = Complex {
-                    re: u.re - t.re,
-                    im: u.im - t.im,
-                };
+                let vr = re[i1];
+                let vi = im[i1];
+                let wr = tw_re[k];
+                let wi = tw_im[k];
+                let tr = vr * wr - vi * wi;
+                let ti = vr * wi + vi * wr;
+                let ur = re[i0];
+                let ui = im[i0];
+                re[i0] = ur + tr;
+                im[i0] = ui + ti;
+                re[i1] = ur - tr;
+                im[i1] = ui - ti;
             }
         }
     }
 }
 
 struct ConvolutionState {
-    ir_partitions: Vec<Complex>,
+    ir_re: Vec<f32>,
+    ir_im: Vec<f32>,
     num_partitions: usize,
-    ring: Vec<Complex>,
+    ring_re: Vec<f32>,
+    ring_im: Vec<f32>,
     ring_head: usize,
-    fft_buf: Box<[Complex; FFT_SIZE]>,
+    fft_re: Box<[f32; FFT_SIZE]>,
+    fft_im: Box<[f32; FFT_SIZE]>,
 }
 
 impl ConvolutionState {
@@ -197,64 +286,87 @@ impl ConvolutionState {
         if num_partitions == 0 {
             return None;
         }
-        let mut ir_partitions = Vec::with_capacity(num_partitions * HALF_BINS);
+        let mut ir_re = Vec::with_capacity(num_partitions * HALF_BINS);
+        let mut ir_im = Vec::with_capacity(num_partitions * HALF_BINS);
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
             for b in 0..HALF_BINS {
-                ir_partitions.push(Complex {
-                    re: part[2 * b],
-                    im: part[2 * b + 1],
-                });
+                ir_re.push(part[2 * b]);
+                ir_im.push(part[2 * b + 1]);
             }
         }
         Some(Self {
-            ir_partitions,
+            ir_re,
+            ir_im,
             num_partitions,
-            ring: vec![Complex::ZERO; num_partitions * HALF_BINS],
+            ring_re: vec![0.0; num_partitions * HALF_BINS],
+            ring_im: vec![0.0; num_partitions * HALF_BINS],
             ring_head: 0,
-            fft_buf: Box::new([Complex::ZERO; FFT_SIZE]),
+            fft_re: Box::new([0.0; FFT_SIZE]),
+            fft_im: Box::new([0.0; FFT_SIZE]),
         })
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        for i in 0..BLOCK_SIZE {
-            self.fft_buf[i] = Complex {
-                re: input[i],
-                im: 0.0,
-            };
-        }
-        self.fft_buf[BLOCK_SIZE..FFT_SIZE].fill(Complex::ZERO);
+        self.process_with_simd(input, output, gains, use_avx2_fma());
+    }
 
-        fft(&mut self.fft_buf, false);
+    fn process_with_simd(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2], simd: bool) {
+        self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
+        self.fft_re[BLOCK_SIZE..FFT_SIZE].fill(0.0);
+        self.fft_im.fill(0.0);
+
+        fft(&mut self.fft_re, &mut self.fft_im, false, simd);
 
         let head_offset = self.ring_head * HALF_BINS;
-        self.ring[head_offset..head_offset + HALF_BINS]
-            .copy_from_slice(&self.fft_buf[..HALF_BINS]);
+        self.ring_re[head_offset..head_offset + HALF_BINS].copy_from_slice(&self.fft_re[..HALF_BINS]);
+        self.ring_im[head_offset..head_offset + HALF_BINS].copy_from_slice(&self.fft_im[..HALF_BINS]);
 
-        self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
+        self.fft_re[..HALF_BINS].fill(0.0);
+        self.fft_im[..HALF_BINS].fill(0.0);
         for k in 0..self.num_partitions {
             let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
-            let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
-            let ir_part = &self.ir_partitions[k * HALF_BINS..(k + 1) * HALF_BINS];
+            let xr = &self.ring_re[slot * HALF_BINS..(slot + 1) * HALF_BINS];
+            let xi = &self.ring_im[slot * HALF_BINS..(slot + 1) * HALF_BINS];
+            let hr = &self.ir_re[k * HALF_BINS..(k + 1) * HALF_BINS];
+            let hi = &self.ir_im[k * HALF_BINS..(k + 1) * HALF_BINS];
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if simd {
+                // SAFETY: caller verified AVX2+FMA support and every slice has length >= HALF_BINS (1024).
+                unsafe {
+                    mac_bins_avx2(
+                        &mut self.fft_re[..HALF_BINS],
+                        &mut self.fft_im[..HALF_BINS],
+                        xr,
+                        xi,
+                        hr,
+                        hi,
+                    );
+                }
+                continue;
+            }
             for b in 0..HALF_BINS {
-                x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
+                self.fft_re[b] += xr[b] * hr[b] - xi[b] * hi[b];
+                self.fft_im[b] += xr[b] * hi[b] + xi[b] * hr[b];
             }
         }
 
         self.ring_head = (self.ring_head + 1) % self.num_partitions;
 
-        self.fft_buf[HALF_BINS] = Complex::ZERO;
+        self.fft_re[HALF_BINS] = 0.0;
+        self.fft_im[HALF_BINS] = 0.0;
         for b in 1..HALF_BINS {
-            self.fft_buf[FFT_SIZE - b] = self.fft_buf[b].conj();
+            self.fft_re[FFT_SIZE - b] = self.fft_re[b];
+            self.fft_im[FFT_SIZE - b] = -self.fft_im[b];
         }
 
-        fft(&mut self.fft_buf, true);
+        fft(&mut self.fft_re, &mut self.fft_im, true, simd);
 
         let gain_start = gains[0];
         let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
         for i in 0..BLOCK_SIZE {
             let gain = gain_start + gain_step * (i as f32);
-            output[i] = self.fft_buf[BLOCK_SIZE + i].re * IFFT_SCALE * gain;
+            output[i] = self.fft_re[BLOCK_SIZE + i] * IFFT_SCALE * gain;
         }
     }
 }
@@ -431,6 +543,12 @@ pub extern "system" fn XDspSubmitCommand(
     command: *const Command,
     ticket: *mut u32,
 ) -> HRESULT {
+    thread_local! {
+        static PLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !PLACED.with(|c| c.replace(true)) {
+        super::placement::background_thread("audio dsp");
+    }
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
@@ -643,5 +761,32 @@ mod tests {
         }
 
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn avx2_fma_convolution_matches_scalar() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_f32 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((seed >> 40) as f32) / 8_388_608.0) - 1.0
+        };
+        let parts = 5usize;
+        let ir: Vec<f32> = (0..parts * FFT_SIZE).map(|_| next_f32() * 0.25).collect();
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut scalar = ConvolutionState::from_desc(&desc).expect("scalar state");
+        let mut simd = ConvolutionState::from_desc(&desc).expect("simd state");
+        let mut out_scalar = vec![0.0f32; BLOCK_SIZE];
+        let mut out_simd = vec![0.0f32; BLOCK_SIZE];
+        let mut max_err = 0.0f32;
+        for block in 0..8 {
+            let input: Vec<f32> = (0..BLOCK_SIZE).map(|i| if block == 0 && i == 0 { 1.0 } else { next_f32() }).collect();
+            let gains = [0.25 + block as f32 * 0.1, 0.4 + block as f32 * 0.1];
+            scalar.process_with_simd(&input, &mut out_scalar, gains, false);
+            simd.process_with_simd(&input, &mut out_simd, gains, use_avx2_fma());
+            for (a, b) in out_scalar.iter().zip(&out_simd) {
+                max_err = max_err.max((a - b).abs());
+            }
+        }
+        assert!(max_err < 1e-4, "SIMD vs scalar max abs error too large: {max_err}");
     }
 }
