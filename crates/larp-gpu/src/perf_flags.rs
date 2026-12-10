@@ -80,3 +80,15 @@ pub(crate) fn shadow_rcu() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_SHADOW_RCU", "lock-free RCU flat snapshot for shadow buffer lookups")
 }
+
+#[inline]
+pub(crate) fn bind_elision() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_BIND_ELISION", "zero-swap standing table peek in draw stage_lists")
+}
+
+#[inline]
+pub(crate) fn shape_hash_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_SHAPE_HASH", "parallel 4-lane u64 folding for descriptor shape hashing")
+}

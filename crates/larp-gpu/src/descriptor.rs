@@ -641,13 +641,66 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
+#[inline]
 fn shape_hash(shape: &Shape) -> u64 {
+    if crate::perf_flags::shape_hash_fast() {
+        shape_hash_parallel(shape)
+    } else {
+        shape_hash_serial(shape)
+    }
+}
+
+#[inline]
+fn shape_hash_serial(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
     for &word in shape.1.iter().chain(&shape.2) {
         h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
     }
     h
+}
+
+/// 4-lane parallel u64 folding over the 28 u32 words (14 u64 pairs) of a [`Shape`],
+/// cutting dependency chain length from 28 serial multiplies to 4 parallel steps
+/// while keeping [`SHAPE_NUMBERS_KEPT`] unchanged to avoid L2 pressure.
+#[inline]
+fn shape_hash_parallel(shape: &Shape) -> u64 {
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    const K2: u64 = 0x94D0_49BB_1331_11EB;
+    const K3: u64 = 0xD6E8_FEB8_6659_FD93;
+    #[inline(always)]
+    fn pair(a: u32, b: u32) -> u64 {
+        u64::from(a) | (u64::from(b) << 32)
+    }
+    let a = &shape.1;
+    let b = &shape.2;
+    let mut h0 = pair(a[0], a[1]).wrapping_mul(K0);
+    let mut h1 = pair(a[2], a[3]).wrapping_mul(K1);
+    let mut h2 = pair(a[4], a[5]).wrapping_mul(K2);
+    let mut h3 = pair(a[6], a[7]).wrapping_mul(K3);
+
+    h0 = (h0 ^ pair(a[8], a[9])).wrapping_mul(K0);
+    h1 = (h1 ^ pair(a[10], a[11])).wrapping_mul(K1);
+    h2 = (h2 ^ pair(a[12], a[13])).wrapping_mul(K2);
+    h3 = (h3 ^ pair(b[0], b[1])).wrapping_mul(K3);
+
+    h0 = (h0 ^ pair(b[2], b[3])).wrapping_mul(K0);
+    h1 = (h1 ^ pair(b[4], b[5])).wrapping_mul(K1);
+    h2 = (h2 ^ pair(b[6], b[7])).wrapping_mul(K2);
+    h3 = (h3 ^ pair(b[8], b[9])).wrapping_mul(K3);
+
+    h0 = (h0 ^ pair(b[10], b[11])).wrapping_mul(K0);
+    h1 = (h1 ^ pair(b[12], b[13])).wrapping_mul(K1);
+    h2 ^= u64::from(shape.0).wrapping_mul(K2);
+
+    let mut h = (h0 ^ h1.rotate_left(17))
+        .wrapping_add(h2.rotate_left(31) ^ h3.rotate_left(47));
+    h ^= h >> 30;
+    h = h.wrapping_mul(K1);
+    h ^= h >> 27;
+    h = h.wrapping_mul(K2);
+    h ^ (h >> 31)
 }
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
@@ -2022,5 +2075,28 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn shape_hash_parallel_avalanches_every_field() {
+        use super::{Shape, shape_hash_parallel, shape_number};
+        let base: Shape = (false, [0x1111_2222; 14], [0x3333_4444; 14]);
+        let h_base = shape_hash_parallel(&base);
+        assert_ne!(h_base, shape_hash_parallel(&(true, base.1, base.2)));
+        for i in 0..14 {
+            let mut s1 = base;
+            s1.1[i] ^= 1 << (i % 32);
+            assert_ne!(h_base, shape_hash_parallel(&s1), "shape.1[{i}] must affect hash");
+            let mut s2 = base;
+            s2.2[i] ^= 1 << ((i + 7) % 32);
+            assert_ne!(h_base, shape_hash_parallel(&s2), "shape.2[{i}] must affect hash");
+        }
+        // Lookup parity through shape_number across repeated calls.
+        let n1 = shape_number(base).expect("shape numbered");
+        let n2 = shape_number(base).expect("shape repeated");
+        assert_eq!(n1, n2);
+        let alt: Shape = (true, base.1, base.2);
+        let n3 = shape_number(alt).expect("alt shape numbered");
+        assert_ne!(n1, n3);
     }
 }

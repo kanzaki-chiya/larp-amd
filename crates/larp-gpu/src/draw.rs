@@ -3271,9 +3271,11 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let listed = if u.root == RootType::Table {
+                        made.iter().find(|m| m.0 == u.slot)
+                    } else {
+                        None
+                    };
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
@@ -5208,11 +5210,43 @@ impl State {
                 &selected[..]
             };
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
-            let lent = self.lent.take().unwrap_or_default();
-            let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
-            self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
-            stood?;
+            let writes = match described {
+                Described::Persistent(i) => crate::tablefill::writes(i),
+                _ => 0,
+            };
+            let fast_stood = crate::perf_flags::bind_elision() && match at {
+                At::Slot(s) => {
+                    let b = &self.table_slots[usize::from(compute)][usize::from(s)].built;
+                    b.made
+                        && b.part == self.part
+                        && b.list == list.id()
+                        && b.live == self.live.serial()
+                        && b.heap == heap_key
+                        && b.writes == writes
+                        && b.counts == now
+                        && b.owed == 0
+                }
+                At::Persistent(i) => self.persistent.get(&i).is_some_and(|b| {
+                    b.made
+                        && b.part == self.part
+                        && b.list == list.id()
+                        && b.live == self.live.serial()
+                        && b.heap == heap_key
+                        && b.writes == writes
+                        && b.counts == now
+                        && b.owed == 0
+                }),
+            };
+            if fast_stood {
+                crate::tablefill::add(crate::tablefill::N::Found, 1);
+                crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+            } else {
+                let lent = self.lent.take().unwrap_or_default();
+                let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+                self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+                stood?;
+            }
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
