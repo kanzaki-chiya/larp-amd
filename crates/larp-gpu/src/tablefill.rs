@@ -375,12 +375,15 @@ const TOGETHER: u32 = 256;
 /// additions each); and only where a report is printed (a diagnostics
 /// build, or with the card's time). What is rare and says a premise is
 /// wrong is counted at once, always.
+#[inline]
 pub(crate) fn add(n: N, by: u64) {
     if matches!(n, N::Dropped | N::OddLayouts) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+    // Every ordinary counter appears in the card-time INFO line.
+    #[cfg(not(feature = "diagnostics"))]
+    if !crate::cardzones::times() {
         return;
     }
     LOCAL.with(|l| {
@@ -399,6 +402,19 @@ pub(crate) fn add(n: N, by: u64) {
             }
         }
     });
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_adds_follow_report_availability() {
+    let enabled = cfg!(feature = "diagnostics") || crate::cardzones::times();
+    std::thread::spawn(move || {
+        add(N::Fills, 7);
+        assert_eq!(LOCAL.with(|l| l.counts[N::Fills as usize].get()), if enabled { 7 } else { 0 });
+        let before = TOTAL[N::Dropped as usize].load(Relaxed);
+        add(N::Dropped, 1);
+        assert!(TOTAL[N::Dropped as usize].load(Relaxed) > before);
+    }).join().unwrap();
 }
 
 /// The counts since the last call with `seen`, per frame.

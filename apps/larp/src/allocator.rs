@@ -5,17 +5,35 @@ use windows_sys::Win32::System::Environment::GetEnvironmentVariableA;
 
 pub(super) struct Allocator;
 
-fn enabled() -> bool {
+// Called before main. Both switches must be read without allocating.
+fn default_on(name: &std::ffi::CStr) -> bool {
+    let mut buf = [0; 4];
+    let n = unsafe { GetEnvironmentVariableA(name.as_ptr().cast(), buf.as_mut_ptr(), 4) };
+    !(n == 1 && buf[0] == b'0' || n == 3 && buf[..3].eq_ignore_ascii_case(b"off"))
+}
+
+fn legacy_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        // Called even before main. Reading into a stack buffer avoids recursively
-        // allocating through this allocator while it selects its backend.
-        let mut buf = [0; 4];
-        let n = unsafe {
-            GetEnvironmentVariableA(c"LARP_MIMALLOC".as_ptr().cast(), buf.as_mut_ptr(), 4)
-        };
-        !(n == 1 && buf[0] == b'0' || n == 3 && buf[..3].eq_ignore_ascii_case(b"off"))
-    })
+    *ENABLED.get_or_init(|| default_on(c"LARP_MIMALLOC"))
+}
+
+#[inline(always)]
+fn enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static MODE: AtomicU8 = AtomicU8::new(0);
+    match MODE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        3 => legacy_enabled(),
+        _ => {
+            static INIT: std::sync::Once = std::sync::Once::new();
+            INIT.call_once(|| {
+                let mode = if default_on(c"LARP_OPT_HOT_FLAGS") { 1 + u8::from(legacy_enabled()) } else { 3 };
+                MODE.store(mode, Relaxed);
+            });
+            legacy_enabled()
+        }
+    }
 }
 
 // SAFETY: the immutable process-wide choice routes each pointer and layout

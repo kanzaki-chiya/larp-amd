@@ -104,9 +104,35 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
+#[inline(always)]
 pub(crate) fn times() -> bool {
+    static MODE: AtomicU8 = AtomicU8::new(0);
+    match MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        3 => legacy_times(),
+        _ => {
+            static INIT: std::sync::Once = std::sync::Once::new();
+            INIT.call_once(|| {
+                let fast = std::env::var_os("LARP_OPT_HOT_FLAGS")
+                    .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+                MODE.store(if fast { 1 + u8::from(legacy_times()) } else { 3 }, Ordering::Relaxed);
+            });
+            legacy_times()
+        }
+    }
+}
+
+fn legacy_times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+}
+
+#[cfg(test)]
+#[test]
+fn card_time_flag_matches_the_process_setting() {
+    let expected = std::env::var("LARP_CARD_TIMES").is_ok_and(|v| !v.is_empty() && v != "0");
+    for _ in 0..128 { assert_eq!(times(), expected); }
 }
 
 /// Whether lists take timestamps at all in this run.
