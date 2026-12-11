@@ -1780,6 +1780,13 @@ unsafe impl Sync for Shadow {}
 
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
+    /// Whether this shadow is backed by an uploaded buffer object (whose
+    /// open write locks need per-draw tracking in release builds).
+    #[inline]
+    pub(crate) fn has_uploaded(&self) -> bool {
+        self.uploaded.is_some()
+    }
+
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
     }
@@ -3676,6 +3683,15 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
     })
 }
 
+fn kept_with_span(address: u64, end: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
+    let opened = OPENED.load(Ordering::Acquire);
+    KEPT_ANSWERS.with_borrow(|(kept, _)| {
+        kept.iter()
+            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
+            .map(|k| (Arc::clone(&k.copy), k.from, k.until, k.end))
+    })
+}
+
 /// The calling thread keeps `answer`, and lets go the answers the table's
 /// change has ended, with their copies; with none ended and no place free,
 /// in the place of the oldest.
@@ -4185,6 +4201,78 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 #[track_caller]
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
+}
+
+/// As [`find`], also returning the valid `holding_span` `(from, until, entry_end)`
+/// when the hit is a materialized non-object buffer so `draw::Memo` can cache
+/// the span in its flat SoA range table (ported from skuza-oss/vodka, GPL-3.0).
+#[track_caller]
+pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
+    let end = address.checked_add(len.max(1))?;
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::answer(address).map(|s| (s, address, address.saturating_add(1), end));
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::pager::in_arena(address as usize, 1) {
+        crate::pieces::arena_asked(address, std::panic::Location::caller());
+    }
+    if let Some(hit) = kept_with_span(address, end) {
+        #[cfg(feature = "diagnostics")]
+        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(hit);
+    }
+    let opened = OPENED.load(Ordering::Acquire);
+    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+        if kept.iter().any(|k| k.opened != opened) {
+            kept.retain(|k| k.opened == opened);
+        }
+    });
+    if crate::perf_flags::shadow_rcu() {
+        let snap = flat_snapshot(opened);
+        if let Some((idx, from, until)) = snap.holding_span(address, end) {
+            let entry = &snap.entries[idx];
+            if let Some(shadow) = &entry.shadow
+                && entry.object.is_none()
+            {
+                if shadow.fed {
+                    #[cfg(feature = "diagnostics")]
+                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    keep(Kept {
+                        opened: snap.opened,
+                        from,
+                        until,
+                        end: snap.ends[idx],
+                        copy: std::rc::Rc::new(Arc::clone(shadow)),
+                    });
+                }
+                note_small(shadow);
+                return Some((Arc::clone(shadow), from, until, snap.ends[idx]));
+            }
+        }
+    } else {
+        let map = buffers();
+        if let Some((key, from, until)) = holding_span(&map, address, end) {
+            let entry = &map[&key];
+            if let Some(shadow) = &entry.shadow
+                && entry.object.is_none()
+            {
+                if shadow.fed {
+                    #[cfg(feature = "diagnostics")]
+                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    keep(Kept {
+                        opened,
+                        from,
+                        until,
+                        end: entry.end,
+                        copy: std::rc::Rc::new(Arc::clone(shadow)),
+                    });
+                }
+                note_small(shadow);
+                return Some((Arc::clone(shadow), from, until, entry.end));
+            }
+        }
+    }
+    lookup(address, len, end).map(|s| (s, address, address.saturating_add(1), end))
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an

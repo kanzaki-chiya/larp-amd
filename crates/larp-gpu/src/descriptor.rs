@@ -1602,6 +1602,17 @@ pub(crate) fn named(handle: u64) -> Named {
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
+/// Takes a coherent 32-byte snapshot of the view slot record for cache keys
+/// (`State::byte_views`). Ported from skuza-oss/vodka (GPL-3.0, commit 2d1dc514).
+#[inline]
+pub(crate) fn record_words(handle: u64) -> [u64; 4] {
+    if handle == 0 {
+        return [0; 4];
+    }
+    // SAFETY: `[u32; 8]` and `[u64; 4]` are both 32 bytes and every bit pattern is valid.
+    unsafe { std::mem::transmute(read_record::<8>(handle)) }
+}
+
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
