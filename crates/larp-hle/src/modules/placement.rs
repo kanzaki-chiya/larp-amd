@@ -348,15 +348,55 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
+/// MXCSR flush-to-zero (results) and denormals-are-zero (inputs) bits
+/// (ported from skuza-oss/vodka, GPL-3.0, commit 43d60e81).
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let opt = std::env::var_os("LARP_OPT_LOCKFREE_HOT")
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        let keep = std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        let on = opt && !keep;
+        tracing::info!(
+            on,
+            "audio/title threads: MXCSR FTZ+DAZ denormal flush (LARP_OPT_LOCKFREE_HOT, LARP_DENORMALS=keep to disable)"
+        );
+        on
+    })
+}
+
+/// Enables the console's denormal handling (FTZ+DAZ) on the calling thread to
+/// avoid slow subnormal arithmetic in audio mixers, DSP convolution, and XMA/Opus.
+pub(crate) fn console_float_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only FTZ+DAZ bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
+    console_float_mode();
     if mode() == Mode::Fast {
         bind(current_thread(), Side::Title);
     }
 }
 
 pub fn main_thread() {
+    console_float_mode();
     if mode() == Mode::Hybrid {
         pin_current("title main");
     } else {
@@ -756,5 +796,18 @@ mod tests {
                 eprintln!("{role}: affinity {expected:#x}");
             }).join().unwrap();
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn console_float_mode_enables_ftz_and_daz() {
+        std::thread::spawn(|| {
+            console_float_mode();
+            let mut csr = 0u32;
+            unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack)) };
+            assert_eq!(csr & FTZ_DAZ, FTZ_DAZ);
+        })
+        .join()
+        .unwrap();
     }
 }

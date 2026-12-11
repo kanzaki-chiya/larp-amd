@@ -547,6 +547,7 @@ pub extern "system" fn XDspSubmitCommand(
         static PLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     if !PLACED.with(|c| c.replace(true)) {
+        super::placement::console_float_mode();
         super::placement::background_thread("audio dsp");
     }
     if stream.is_null() || command.is_null() {

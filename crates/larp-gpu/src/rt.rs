@@ -1039,46 +1039,83 @@ unsafe impl Sync for Live {}
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
-static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
+static LIVE: std::sync::RwLock<Option<(u64, Arc<Live>)>> = std::sync::RwLock::new(None);
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
+/// Zero-clone single-pass dedup ported from skuza-oss/vodka (GPL-3.0, commit 43d60e81).
 fn live() -> Arc<Live> {
-    let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, mut buffers, leases, spans, ranges) = {
-        let m = map();
-        let at = BOTTOMS.load(Ordering::Relaxed);
+    if crate::perf_flags::lockfree_hot() {
+        let at = BOTTOMS.load(Ordering::Acquire);
+        let kept = LIVE.read().unwrap_or_else(|e| e.into_inner());
         if let Some((made_at, live)) = kept.as_ref()
             && *made_at == at
         {
             return live.clone();
         }
-        // Build the persistent arrays directly from the map. The old
-        // intermediate tuple Vec cloned every resource and Arc, then
-        // cloned the Arcs again into the arrays below.
-        let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
-        let items = m
-            .as_ref()
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .map(|(&address, s)| {
-                (
-                    s.top,
-                    address,
-                    s.gpu,
-                    s.range.as_ref().map_or(NONE, |r| r.at as u32),
-                    &s.resource,
-                    s.lease.as_ref(),
-                    s.span.as_ref(),
-                    s.range.as_ref(),
-                )
-            });
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
-        (at, table, offsets, buffers, leases, spans, ranges)
+    }
+    let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    let (at, table, offsets, buffers, leases, spans, ranges) = {
+        let m = map();
+        let at = BOTTOMS.load(Ordering::Acquire);
+        if let Some((made_at, live)) = kept.as_ref()
+            && *made_at == at
+        {
+            return live.clone();
+        }
+        if crate::perf_flags::lockfree_hot() {
+            let cap = m.as_ref().map_or(0, BTreeMap::len);
+            let mut table: Vec<u64> = Vec::with_capacity(cap * 2);
+            let mut offsets: Vec<u32> = Vec::with_capacity(cap);
+            let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
+            let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
+            let mut leases: Vec<Arc<Lease>> = Vec::with_capacity(cap);
+            let mut spans: Vec<Arc<Span>> = Vec::with_capacity(cap);
+            let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
+            if let Some(m) = m.as_ref() {
+                for (&a, s) in m.iter().filter(|(_, s)| !s.top) {
+                    table.push(a);
+                    table.push(s.gpu);
+                    offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+                    if seen_bufs.insert(s.resource.as_raw() as usize) {
+                        buffers.push(s.resource.clone());
+                    }
+                    if let Some(l) = &s.lease {
+                        leases.push(l.clone());
+                    }
+                    if let Some(sp) = &s.span {
+                        spans.push(sp.clone());
+                    }
+                    if let Some(r) = &s.range {
+                        ranges.push(r.clone());
+                    }
+                }
+            }
+            (at, table, offsets, buffers, leases, spans, ranges)
+        } else {
+            let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
+            let items = m
+                .as_ref()
+                .into_iter()
+                .flat_map(|m| m.iter())
+                .map(|(&address, s)| {
+                    (
+                        s.top,
+                        address,
+                        s.gpu,
+                        s.range.as_ref().map_or(NONE, |r| r.at as u32),
+                        &s.resource,
+                        s.lease.as_ref(),
+                        s.span.as_ref(),
+                        s.range.as_ref(),
+                    )
+                });
+            let (table, offsets, mut buffers, leases, spans, ranges) = live_parts(items, count);
+            buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
+            buffers.dedup_by_key(|r| r.as_raw() as usize);
+            (at, table, offsets, buffers, leases, spans, ranges)
+        }
     };
-    // (in the order of the title addresses: the map's)
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
     let live = Arc::new(Live {
         table,
         offsets,
@@ -2005,12 +2042,20 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory.
+/// Reads a `T` of title memory (VEH-guarded in-place copy first when
+/// `LARP_OPT_LOCKFREE_HOT` is on to avoid `ReadProcessMemory` syscalls;
+/// ported from skuza-oss/vodka, GPL-3.0, commit 2d1dc514).
+#[inline]
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
     let mut v = T::default();
+    if crate::perf_flags::lockfree_hot()
+        && crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>())
+    {
+        return Some(v);
+    }
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
     crate::host::read_into(at as *const u8, bytes).then_some(v)

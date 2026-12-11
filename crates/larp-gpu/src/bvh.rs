@@ -17,7 +17,7 @@
 
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Set once the four are in place (see [`hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -31,12 +31,20 @@ pub(crate) fn hooked() -> bool {
 }
 
 /// Reads a `T` of title memory at `at` (any title address); None if it is
-/// not readable.
+/// not readable. Uses VEH-protected in-place copy first when
+/// `LARP_OPT_LOCKFREE_HOT` is on (ported from skuza-oss/vodka, GPL-3.0,
+/// commit abd2817b).
+#[inline]
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
     let mut v = T::default();
+    if crate::perf_flags::lockfree_hot()
+        && crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>())
+    {
+        return Some(v);
+    }
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
     crate::host::read_into(at as *const u8, bytes).then_some(v)
@@ -186,10 +194,32 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
 
 /// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
 /// this build, none made yet, or after the device's end).
+#[inline]
 fn arena_entry(slot: u64) -> Option<(u64, u64)> {
+    static CACHED_ARENA: AtomicU64 = AtomicU64::new(0);
+    static CACHED_48: AtomicU64 = AtomicU64::new(0);
+    static CACHED_C0: AtomicU64 = AtomicU64::new(0);
     let global = ARENA.load(Ordering::Acquire) as u64;
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
+    if crate::perf_flags::lockfree_hot() && CACHED_ARENA.load(Ordering::Acquire) == arena {
+        let cached = match slot {
+            0x48 => CACHED_48.load(Ordering::Relaxed),
+            0xC0 => CACHED_C0.load(Ordering::Relaxed),
+            _ => 0,
+        };
+        if cached != 0 {
+            return Some((arena, cached));
+        }
+    }
+    let vtable = read::<u64>(arena)?;
+    let entry = read::<u64>(vtable + slot).filter(|&f| f != 0)?;
+    if crate::perf_flags::lockfree_hot() && (slot == 0x48 || slot == 0xC0) {
+        let e48 = if slot == 0x48 { entry } else { read::<u64>(vtable + 0x48).unwrap_or(0) };
+        let ec0 = if slot == 0xC0 { entry } else { read::<u64>(vtable + 0xC0).unwrap_or(0) };
+        CACHED_48.store(e48, Ordering::Relaxed);
+        CACHED_C0.store(ec0, Ordering::Relaxed);
+        CACHED_ARENA.store(arena, Ordering::Release);
+    }
     Some((arena, entry))
 }
 
@@ -315,4 +345,27 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         ms(walks.iter().map(|w| w.2).sum()),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arena_entry_reads_and_caches_vtable_slots() {
+        let mut vtable = [0u64; 32];
+        vtable[0x48 / 8] = 0x1111_2222_3333_4444;
+        vtable[0xC0 / 8] = 0x5555_6666_7777_8888;
+        let arena_obj = vtable.as_ptr() as u64;
+        let arena_ptr = &arena_obj as *const u64 as u64;
+        let global = &arena_ptr as *const u64 as usize;
+        let prev = ARENA.swap(global, Ordering::AcqRel);
+        let r48 = arena_entry(0x48);
+        let rc0 = arena_entry(0xC0);
+        let r48_cached = arena_entry(0x48);
+        ARENA.store(prev, Ordering::Release);
+        assert_eq!(r48, Some((arena_ptr, 0x1111_2222_3333_4444)));
+        assert_eq!(rc0, Some((arena_ptr, 0x5555_6666_7777_8888)));
+        assert_eq!(r48_cached, r48);
+    }
 }

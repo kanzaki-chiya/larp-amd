@@ -259,6 +259,7 @@ pub extern "system" fn XApuEnqueueCommand(
         static PLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     if !PLACED.with(|c| c.replace(true)) {
+        super::placement::console_float_mode();
         super::placement::background_thread("audio apu/opus");
     }
     if handle.is_null() || command.is_null() {
