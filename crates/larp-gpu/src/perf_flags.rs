@@ -92,3 +92,45 @@ pub(crate) fn shape_hash_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_SHAPE_HASH", "parallel 4-lane u64 folding for descriptor shape hashing")
 }
+
+#[inline]
+pub(crate) fn safecopy_avx2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_SAFECOPY_AVX2", "128B unrolled AVX2 safecopy")
+}
+
+#[inline]
+pub(crate) fn heapfeed_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_HEAPFEED_COALESCE", "heapfeed 2KB/1MB gap coalescing")
+}
+
+#[inline]
+pub(crate) fn byteview_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_BYTEVIEW_CACHE", "draw byte_views SRV cache")
+}
+
+#[inline]
+pub(crate) fn draw_fastpath() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_DRAW_FASTPATH", "draw/stage/host fast paths")
+}
+
+#[inline]
+pub(crate) fn lockfree_hot() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_LOCKFREE_HOT", "lock-free heap/resource and zero-syscall RT/BVH hot paths")
+}
+
+#[inline]
+pub(crate) fn rt_compact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_RT_COMPACT", "DXR ray-tracing acceleration structure compaction")
+}
+
+#[inline]
+pub(crate) fn coalesce_sends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_COALESCE_SENDS", "coalesce submissions and O(1) wave-batched mips_send")
+}
