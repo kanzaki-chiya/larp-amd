@@ -1774,9 +1774,21 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The store's look at the card's memory once per frame when
+/// `LARP_OPT_COALESCE_SENDS` is on (larpcity #3035; ported from
+/// skuza-oss/vodka, GPL-3.0, commit 0208882f), avoiding acquiring the global
+/// `MIPS` mutex on every split submission within the same frame.
 pub(crate) fn submission() {
+    if crate::perf_flags::coalesce_sends() {
+        static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        let frame = crate::frame::current();
+        if LAST_TRIM_FRAME.load(Relaxed) == frame {
+            return;
+        }
+        if LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+            return;
+        }
+    }
     with_mips(|m| m.store.trim());
 }
 

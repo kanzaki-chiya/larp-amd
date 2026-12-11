@@ -261,6 +261,7 @@ pub extern "system" fn XApuEnqueueCommand(
     if !PLACED.with(|c| c.replace(true)) {
         super::placement::console_float_mode();
         super::placement::background_thread("audio apu/opus");
+        super::placement::raise_audio_priority();
     }
     if handle.is_null() || command.is_null() {
         return E_INVALIDARG;

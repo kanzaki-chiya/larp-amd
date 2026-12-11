@@ -386,6 +386,29 @@ pub(crate) fn console_float_mode() {
     }
 }
 
+/// Raises the current audio/DSP thread priority to `THREAD_PRIORITY_HIGHEST`
+/// (never downgrading `THREAD_PRIORITY_TIME_CRITICAL`) so heavy render/streaming
+/// threads cannot preempt audio decode/convolution and cause crackling while
+/// keeping `LARP_HYBRID_BG_E` E-core placement intact (ported from
+/// skuza-oss/vodka, GPL-3.0, commit f57e5a41).
+pub(crate) fn raise_audio_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    let on = std::env::var_os("LARP_OPT_COALESCE_SENDS")
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+    if !on {
+        return;
+    }
+    // SAFETY: pseudo handle for the calling thread.
+    unsafe {
+        let cur = GetThreadPriority(GetCurrentThread());
+        if cur < THREAD_PRIORITY_HIGHEST {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+    }
+}
+
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {

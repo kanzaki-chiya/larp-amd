@@ -7738,13 +7738,13 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64) {
+    fn texture_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
+        self.mips_send(number, prelude.as_deref_mut());
         if let Some(drained) = crate::texevents::take() {
-            self.texture_drain(number, drained);
+            self.texture_drain(number, drained, prelude);
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
@@ -7774,7 +7774,7 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, prelude: Option<&mut PreludeSends>) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -7788,7 +7788,8 @@ impl Host {
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
-            crate::cardzones::layer(&list, true, "layer: texture uploads");
+            let ahead = prelude.is_none();
+            crate::cardzones::layer(&list, ahead, "layer: texture uploads");
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
             let mut seen = std::collections::BTreeSet::new();
@@ -7838,11 +7839,16 @@ impl Host {
                         list.ResourceBarrier(&to_read);
                     }
                     crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                    if let Some(batch) = prelude {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        Ok(())
-                    })?;
+                        batch.push(list.cast()?);
+                    } else {
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            list.Close()?;
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                            Ok(())
+                        })?;
+                    }
                     Ok(())
                 })()
             };
@@ -7853,7 +7859,9 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
+            if ahead {
+                self.card_sent(crate::queues::GRAPHICS);
+            }
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
@@ -7880,10 +7888,10 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    fn mips_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
-        // The kept textures' look at the card's memory, once a submission.
+        // The kept textures' look at the card's memory, once per frame when coalesced.
         crate::mips::submission();
         let ops = crate::mips::take();
         if ops.is_empty() {
@@ -7895,15 +7903,23 @@ impl Host {
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
         }
-        // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        // O(1) lookup by Arc pointer address (larpcity #4404; ported from
+        // skuza-oss/vodka, GPL-3.0, commit 0208882f).
+        fn find(
+            seen: &mut Vec<Seen>,
+            seen_idx: &mut FastMap<usize, usize>,
+            hosted: &std::sync::Arc<Hosted>,
+        ) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(&i) = seen_idx.get(&key) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            seen_idx.insert(key, i);
+            Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -7915,65 +7931,194 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
-        crate::cardzones::layer(&list, true, "layer: mip handles' copies");
+        let ahead = prelude.is_none();
+        crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let wave_batch = crate::perf_flags::coalesce_sends();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                for op in &ops {
-                    match op {
-                        Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                if wave_batch {
+                    enum ResolvedOp {
+                        Upload { op_idx: usize, into: usize },
+                        Copy { op_idx: usize, from: usize, into: usize },
+                    }
+                    let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
+                    for (op_idx, op) in ops.iter().enumerate() {
+                        match op {
+                            Op::Upload { into, buffer, .. } => {
+                                buffers.push(buffer.clone());
+                                if let Some(i) = find(&mut seen, &mut seen_idx, into) {
+                                    resolved.push(ResolvedOp::Upload { op_idx, into: i });
+                                }
                             }
-                            for &(subresource, footprint) in copies {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(buffer),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            Op::Copy { from, into, .. } => {
+                                if let (Some(f), Some(i)) = (
+                                    find(&mut seen, &mut seen_idx, from),
+                                    find(&mut seen, &mut seen_idx, into),
+                                ) {
+                                    resolved.push(ResolvedOp::Copy { op_idx, from: f, into: i });
+                                }
                             }
-                        }
-                        Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
-                                continue;
-                            };
-                            move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
-                            for &(source, destination) in subresources {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[f].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            Op::Shows { handle, hosted } => {
+                                let _ = find(&mut seen, &mut seen_idx, hosted);
+                                shows.push((*handle, hosted.clone()));
                             }
                         }
-                        Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
-                            shows.push((*handle, hosted.clone()));
+                    }
+                    let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
+                    let mut wave_touched: Vec<usize> = Vec::new();
+                    let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                    let flush_wave = |seen: &mut [Seen],
+                                      wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
+                                      wave_touched: &mut Vec<usize>,
+                                      wave_ops: &mut Vec<ResolvedOp>,
+                                      barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                        if wave_ops.is_empty() {
+                            return;
+                        }
+                        for idx in wave_touched.drain(..) {
+                            if let Some(want) = wave_state[idx].take() {
+                                move_to(seen, idx, want, barriers);
+                            }
+                        }
+                        if !barriers.is_empty() {
+                            list.ResourceBarrier(barriers);
+                            barriers.clear();
+                        }
+                        for rop in wave_ops.drain(..) {
+                            match rop {
+                                ResolvedOp::Upload { op_idx, into } => {
+                                    if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
+                                        for &(subresource, footprint) in copies {
+                                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                                pResource: std::mem::transmute_copy(&seen[into].texture),
+                                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                            };
+                                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                                pResource: std::mem::transmute_copy(buffer),
+                                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                            };
+                                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                        }
+                                    }
+                                }
+                                ResolvedOp::Copy { op_idx, from: f, into: i } => {
+                                    if let Op::Copy { subresources, .. } = &ops[op_idx] {
+                                        for &(source, destination) in subresources {
+                                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                                pResource: std::mem::transmute_copy(&seen[i].texture),
+                                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
+                                            };
+                                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                                pResource: std::mem::transmute_copy(&seen[f].texture),
+                                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
+                                            };
+                                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    for rop in resolved {
+                        match rop {
+                            ResolvedOp::Upload { op_idx, into } => {
+                                if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
+                                    flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                }
+                                if wave_state[into].is_none() {
+                                    wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
+                                    wave_touched.push(into);
+                                }
+                                wave_ops.push(ResolvedOp::Upload { op_idx, into });
+                            }
+                            ResolvedOp::Copy { op_idx, from, into } => {
+                                let conflict = from == into
+                                    || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
+                                    || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
+                                if conflict {
+                                    flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                }
+                                if from != into {
+                                    if wave_state[from].is_none() {
+                                        wave_state[from] = Some(D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                        wave_touched.push(from);
+                                    }
+                                    if wave_state[into].is_none() {
+                                        wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
+                                        wave_touched.push(into);
+                                    }
+                                }
+                                wave_ops.push(ResolvedOp::Copy { op_idx, from, into });
+                            }
+                        }
+                    }
+                    flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                } else {
+                    for op in &ops {
+                        match op {
+                            Op::Upload { into, buffer, copies } => {
+                                buffers.push(buffer.clone());
+                                let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
+                                move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                                if !barriers.is_empty() {
+                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                }
+                                for &(subresource, footprint) in copies {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[i].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(buffer),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                            Op::Copy { from, into, subresources } => {
+                                let (Some(f), Some(i)) = (
+                                    find(&mut seen, &mut seen_idx, from),
+                                    find(&mut seen, &mut seen_idx, into),
+                                ) else {
+                                    continue;
+                                };
+                                move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                                move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                                if !barriers.is_empty() {
+                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                }
+                                for &(source, destination) in subresources {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[i].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[f].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                            Op::Shows { handle, hosted } => {
+                                let _ = find(&mut seen, &mut seen_idx, hosted);
+                                shows.push((*handle, hosted.clone()));
+                            }
                         }
                     }
                 }
@@ -7985,11 +8130,16 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
+                if let Some(batch) = prelude.as_deref_mut() {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                    batch.push(list.cast()?);
+                } else {
+                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                        list.Close()?;
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        Ok(())
+                    })?;
+                }
                 Ok(())
             })()
         };
@@ -8007,10 +8157,16 @@ impl Host {
             crate::texevents::handle_sent(*handle, hosted);
             // A loaded handle's upload is on the queue ahead of anything
             // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+            if let Some(batch) = prelude.as_deref_mut() {
+                batch.mips_sent.push(*handle);
+            } else {
+                crate::mips::sent(*handle);
+            }
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if ahead {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
@@ -8032,7 +8188,7 @@ impl Host {
     /// lists submitted so far left it in to the copy destination layout
     /// where those do not hold a copy's write (`crate::barriers::bracket`),
     /// copies every upload in event order, and takes it back.
-    fn object_send(&self, number: u64) {
+    fn object_send(&self, number: u64, prelude: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("object_send");
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
@@ -8054,7 +8210,8 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
-        crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
+        let ahead = prelude.is_none();
+        crate::cardzones::layer(&list, ahead, "layer: uploads into texture objects");
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints
         // inside them.
@@ -8078,11 +8235,16 @@ impl Host {
                 }
                 crate::barriers::record_textures(&list, &back);
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
+                if let Some(batch) = prelude {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                    batch.push(list.cast()?);
+                } else {
+                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                        list.Close()?;
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        Ok(())
+                    })?;
+                }
                 Ok(())
             })()
         };
@@ -8090,7 +8252,9 @@ impl Host {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if ahead {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
@@ -10064,10 +10228,17 @@ impl Host {
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
+        // Coalesce pre-submission `GRAPHICS` helper lists into the submission's
+        // `ExecuteCommandLists` batch when submitting title work asynchronously
+        // on `GRAPHICS` (never mix helper sends into `execute_own` present copies:
+        // ported from skuza-oss/vodka, GPL-3.0, commit f9be808f).
+        let mut prelude_sends =
+            (late && !own && queue == crate::queues::GRAPHICS && crate::perf_flags::coalesce_sends())
+                .then(PreludeSends::default);
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
-        self.object_send(this_submission);
+        self.object_send(this_submission, prelude_sends.as_mut());
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -10286,7 +10457,7 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
+        self.texture_send(this_submission, prelude_sends.as_mut());
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -10359,7 +10530,15 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        self.sends_signal(&mut submitted, late);
+        let defer_sends_signal = if late
+            && queue == crate::queues::GRAPHICS
+            && prelude_sends.as_ref().is_some_and(|p| !p.is_empty())
+        {
+            self.sends_made.swap(false, Ordering::Relaxed)
+        } else {
+            self.sends_signal(&mut submitted, late);
+            false
+        };
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -10384,12 +10563,16 @@ impl Host {
                     order
                 });
                 // The compare list in a call of its own (see `check_at`).
+                let has_prelude = prelude_sends.as_ref().is_some_and(|p| !p.is_empty());
                 if let Some(at) = check_at
-                    && at > 0
+                    && (at > 0 || has_prelude)
                     && !ends.contains(&at)
                 {
                     ends.push(at);
                     ends.sort_unstable();
+                }
+                if let Some(ref mut prelude) = prelude_sends {
+                    prelude.prepend_into(&mut lists, &mut ends);
                 }
                 // A group that would end with the submission's last list
                 // is the submission itself.
@@ -10406,6 +10589,13 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if let Some(ref mut prelude) = prelude_sends {
+                prelude.finish();
+            }
+            if defer_sends_signal {
+                let mark = marks.first().copied().unwrap_or(fence);
+                self.sends_at.store(mark, Ordering::Release);
+            }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
             let backs: Vec<(usize, usize)> = runs
@@ -16708,5 +16898,83 @@ mod execute_own_retirement_tests {
         assert!(dropped_retired.load(Ordering::SeqCst));
         assert!(dropped_release.load(Ordering::SeqCst));
         assert_eq!(retired_waiting(), 0);
+    }
+}
+
+/// Pre-submission `GRAPHICS` helper lists coalesced into the submission's
+/// `ExecuteCommandLists` batch (`LARP_OPT_COALESCE_SENDS`; ported from
+/// skuza-oss/vodka, GPL-3.0, commits 0208882f, f9be808f).
+#[derive(Default)]
+struct PreludeSends {
+    lists: Vec<Option<ID3D12CommandList>>,
+    /// Loaded mip handles whose upload was deferred in `lists`; notified via
+    /// `crate::mips::sent` immediately after `ExecuteCommandLists`.
+    mips_sent: Vec<u64>,
+}
+
+impl PreludeSends {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.lists.is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, list: ID3D12CommandList) {
+        self.lists.push(Some(list));
+    }
+
+    fn prepend_into(&mut self, lists: &mut Vec<Option<ID3D12CommandList>>, ends: &mut [usize]) {
+        prepend_batch(&mut self.lists, lists, ends);
+    }
+
+    fn finish(&mut self) {
+        for handle in self.mips_sent.drain(..) {
+            crate::mips::sent(handle);
+        }
+    }
+}
+
+/// Prepends `prefix` ahead of `target` and shifts every group end index in `ends`
+/// by `prefix.len()`.
+fn prepend_batch<T>(prefix: &mut Vec<T>, target: &mut Vec<T>, ends: &mut [usize]) {
+    if prefix.is_empty() {
+        return;
+    }
+    let shift = prefix.len();
+    prefix.append(target);
+    std::mem::swap(prefix, target);
+    for end in ends.iter_mut() {
+        *end += shift;
+    }
+}
+
+#[cfg(test)]
+mod prelude_sends_tests {
+    use super::prepend_batch;
+
+    #[test]
+    fn prepend_batch_preserves_order_and_shifts_group_ends() {
+        let mut prefix = vec!["obj", "mip"];
+        let mut target = vec!["title0", "title1", "title2", "copyback"];
+        let mut ends = vec![2, 4];
+
+        prepend_batch(&mut prefix, &mut target, &mut ends);
+
+        assert!(prefix.is_empty());
+        assert_eq!(target, ["obj", "mip", "title0", "title1", "title2", "copyback"]);
+        assert_eq!(ends, [4, 6]);
+    }
+
+    #[test]
+    fn prepend_batch_noop_when_prefix_empty() {
+        let mut prefix: Vec<&str> = Vec::new();
+        let mut target = vec!["title0", "title1"];
+        let mut ends = vec![1];
+
+        prepend_batch(&mut prefix, &mut target, &mut ends);
+
+        assert!(prefix.is_empty());
+        assert_eq!(target, ["title0", "title1"]);
+        assert_eq!(ends, [1]);
     }
 }

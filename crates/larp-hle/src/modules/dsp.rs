@@ -549,6 +549,7 @@ pub extern "system" fn XDspSubmitCommand(
     if !PLACED.with(|c| c.replace(true)) {
         super::placement::console_float_mode();
         super::placement::background_thread("audio dsp");
+        super::placement::raise_audio_priority();
     }
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
